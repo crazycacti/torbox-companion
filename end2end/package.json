@@ -1,0 +1,6 @@
+{
+  "name": "torbox-companion-end2end",
+  "private": true,
+  "scripts": { "test": "playwright test" },
+  "devDependencies": { "@playwright/test": "1.65.2" }
+}

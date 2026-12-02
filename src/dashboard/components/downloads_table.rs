@@ -15,13 +15,39 @@ use chrono::DateTime;
 use serde::{Serialize, Deserialize};
 use std::collections::{HashSet, HashMap};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use futures;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
+const DOWNLOADS_PAGE_SIZE: usize = 50;
+#[cfg(target_arch = "wasm32")]
+const DOWNLOADS_FRAME_SIZE: usize = 6;
+
+#[cfg(target_arch = "wasm32")]
+fn mount_next_download_rows(render_limit: RwSignal<(u64, usize)>, generation: u64) {
+    request_animation_frame(move || {
+        let Some((current_generation, limit)) = render_limit.try_get_untracked() else {
+            return;
+        };
+        if current_generation != generation {
+            return;
+        }
+
+        let next = (limit + DOWNLOADS_FRAME_SIZE).min(DOWNLOADS_PAGE_SIZE);
+        render_limit.set((generation, next));
+        if next < DOWNLOADS_PAGE_SIZE {
+            mount_next_download_rows(render_limit, generation);
+        }
+    });
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DownloadItem {
     pub id: i32,
+    #[serde(default)]
+    pub queued: bool,
     pub name: String,
     pub size: i64,
     pub created_at: String,
@@ -83,10 +109,54 @@ pub enum DownloadType {
     Usenet,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DownloadKey {
+    id: i32,
+    download_type: DownloadType,
+    queued: bool,
+}
+
+impl DownloadItem {
+    fn key(&self) -> DownloadKey {
+        DownloadKey { id: self.id, download_type: self.download_type, queued: self.queued }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct RenderedDownload {
+    revision: usize,
+    item: Arc<DownloadItem>,
+}
+
+impl RenderedDownload {
+    fn key(&self) -> (DownloadKey, usize) {
+        (self.item.key(), self.revision)
+    }
+}
+
+fn reconcile_rendered_downloads(
+    previous: &[RenderedDownload],
+    items: &[DownloadItem],
+    next_revision: &AtomicUsize,
+) -> Vec<RenderedDownload> {
+    let previous: HashMap<_, _> = previous.iter().map(|row| (row.item.key(), row)).collect();
+    items.iter().map(|item| {
+        // Leptos retains the row's captured snapshot while its key is unchanged.
+        if let Some(row) = previous.get(&item.key()).filter(|row| row.item.as_ref() == item) {
+            return (**row).clone();
+        }
+        RenderedDownload {
+            revision: next_revision.fetch_add(1, Ordering::Relaxed),
+            item: Arc::new(item.clone()),
+        }
+    }).collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelectionState {
-    pub selected_items: HashSet<i32>,
-    pub selected_files: HashMap<i32, HashSet<i32>>,
+    pub selected_items: HashSet<DownloadKey>,
+    #[serde(skip)]
+    pub selected_files: HashMap<DownloadKey, HashSet<i32>>,
 }
 
 impl Default for SelectionState {
@@ -120,15 +190,15 @@ impl SelectionState {
         self.selected_files.clear();
     }
 
-    pub fn select_item(&mut self, item_id: i32) {
+    pub fn select_item(&mut self, item_id: DownloadKey) {
         self.selected_items.insert(item_id);
     }
 
-    pub fn deselect_item(&mut self, item_id: i32) {
+    pub fn deselect_item(&mut self, item_id: DownloadKey) {
         self.selected_items.remove(&item_id);
     }
 
-    pub fn toggle_item(&mut self, item_id: i32) {
+    pub fn toggle_item(&mut self, item_id: DownloadKey) {
         if self.selected_items.contains(&item_id) {
             self.selected_items.remove(&item_id);
         } else {
@@ -136,15 +206,15 @@ impl SelectionState {
         }
     }
 
-    pub fn is_item_selected(&self, item_id: i32) -> bool {
+    pub fn is_item_selected(&self, item_id: DownloadKey) -> bool {
         self.selected_items.contains(&item_id)
     }
 
-    pub fn select_file(&mut self, item_id: i32, file_id: i32) {
+    pub fn select_file(&mut self, item_id: DownloadKey, file_id: i32) {
         self.selected_files.entry(item_id).or_insert_with(HashSet::new).insert(file_id);
     }
 
-    pub fn deselect_file(&mut self, item_id: i32, file_id: i32) {
+    pub fn deselect_file(&mut self, item_id: DownloadKey, file_id: i32) {
         if let Some(files) = self.selected_files.get_mut(&item_id) {
             files.remove(&file_id);
             if files.is_empty() {
@@ -153,7 +223,7 @@ impl SelectionState {
         }
     }
 
-    pub fn toggle_file(&mut self, item_id: i32, file_id: i32) {
+    pub fn toggle_file(&mut self, item_id: DownloadKey, file_id: i32) {
         if let Some(files) = self.selected_files.get_mut(&item_id) {
             if files.contains(&file_id) {
                 files.remove(&file_id);
@@ -170,14 +240,14 @@ impl SelectionState {
         }
     }
 
-    pub fn is_file_selected(&self, item_id: i32, file_id: i32) -> bool {
+    pub fn is_file_selected(&self, item_id: DownloadKey, file_id: i32) -> bool {
         self.selected_files.get(&item_id).map_or(false, |files| files.contains(&file_id))
     }
 
     pub fn select_all_items(&mut self, items: &[DownloadItem]) {
         self.selected_items.clear();
         for item in items {
-            self.selected_items.insert(item.id);
+            self.selected_items.insert(item.key());
         }
     }
 
@@ -186,10 +256,12 @@ impl SelectionState {
     }
 
     pub fn toggle_all_items(&mut self, items: &[DownloadItem]) {
-        if self.selected_items.len() == items.len() {
-            self.selected_items.clear();
+        if items.iter().all(|item| self.is_item_selected(item.key())) {
+            for item in items {
+                self.deselect_item(item.key());
+            }
         } else {
-            self.select_all_items(items);
+            self.selected_items.extend(items.iter().map(DownloadItem::key));
         }
     }
 
@@ -199,7 +271,7 @@ impl SelectionState {
             if let Some(window) = web_sys::window() {
                 if let Ok(Some(storage)) = window.local_storage() {
                     if let Ok(serialized) = serde_json::to_string(self) {
-                        let _ = storage.set_item("torbox_selection_state", &serialized);
+                        let _ = storage.set_item("torbox_selection_state_v2", &serialized);
                     }
                 }
             }
@@ -211,7 +283,7 @@ impl SelectionState {
         {
             if let Some(window) = web_sys::window() {
                 if let Ok(Some(storage)) = window.local_storage() {
-                    if let Ok(Some(serialized)) = storage.get_item("torbox_selection_state") {
+                    if let Ok(Some(serialized)) = storage.get_item("torbox_selection_state_v2") {
                         if let Ok(state) = serde_json::from_str::<SelectionState>(&serialized) {
                             return state;
                         }
@@ -338,6 +410,7 @@ impl From<Torrent> for DownloadItem {
 
         Self {
             id: torrent.id,
+            queued: false,
             name: torrent.name,
             size: torrent.size,
             created_at: torrent.created_at,
@@ -414,6 +487,7 @@ impl From<WebDownload> for DownloadItem {
 
         Self {
             id: web_dl.id,
+            queued: false,
             name: web_dl.name,
             size: web_dl.size,
             created_at: web_dl.created_at,
@@ -444,7 +518,7 @@ impl From<WebDownload> for DownloadItem {
             private: false, 
             ratio: None, 
             magnet: None, 
-            source_url: None,
+            source_url: web_dl.original_url,
             seeds: None, 
             peers: None,
             hash: Some(web_dl.hash),
@@ -547,6 +621,7 @@ impl From<UsenetDownload> for DownloadItem {
 
         Self {
             id: usenet.id,
+            queued: false,
             name: usenet.name,
             size: usenet.size,
             created_at: usenet.created_at,
@@ -838,9 +913,8 @@ fn normalize_status(status: &str) -> String {
     }
 }
 
-fn get_status_priority(status: &str) -> u8 {
-    let normalized = normalize_status(status);
-    match normalized.as_str() {
+fn status_priority(normalized: &str) -> u8 {
+    match normalized {
         "Queued" => 1,
         "Downloading" => 2,
         "Seeding" => 3,
@@ -892,6 +966,124 @@ fn get_progress_bar_style(_status: &str, _progress: f32) -> String {
     "background-color: var(--progress-fill);".to_string()
 }
 
+#[cfg(target_arch = "wasm32")]
+fn open_player(window: &web_sys::Window, url: &str) -> bool {
+    matches!(window.open_with_url_and_target(url, "_blank"), Ok(Some(_)))
+        || window.location().set_href(url).is_ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn stored_api_key() -> Option<String> {
+    web_sys::window()?.local_storage().ok()??.get_item("api_key").ok()?.filter(|key| !key.is_empty())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn delete_download(client: &TorboxClient, key: DownloadKey) -> Result<(), crate::api::ApiError> {
+    let operation = "delete".to_owned();
+    if key.queued {
+        client.control_queued_downloads(operation, Some(key.id), None).await?;
+    } else {
+        match key.download_type {
+            DownloadType::Torrent => client.control_torrent(operation, key.id, false).await?,
+            DownloadType::WebDownload => client.control_web_download(operation, key.id, false).await?,
+            DownloadType::Usenet => client.control_usenet_download(operation, key.id, false).await?,
+        };
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn collect_pages<F>(
+    fetch: impl Fn(i32, i32) -> F,
+) -> Result<Vec<DownloadItem>, String>
+where
+    F: std::future::Future<Output = Result<Vec<DownloadItem>, String>>,
+{
+    const UPSTREAM_PAGE_SIZE: i32 = 1000;
+    let mut downloads = Vec::new();
+    let mut seen = HashSet::new();
+    let mut offset = 0i32;
+    loop {
+        let items = fetch(offset, UPSTREAM_PAGE_SIZE).await?;
+        let count = items.len() as i32;
+        let previous_count = seen.len();
+        downloads.extend(items.into_iter().filter(|item| seen.insert(item.key())));
+        if count < UPSTREAM_PAGE_SIZE {
+            return Ok(downloads);
+        }
+        if seen.len() == previous_count {
+            return Err("TorBox returned a repeated download page.".to_owned());
+        }
+        offset = offset.checked_add(count).ok_or("Too many items to list.")?;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn active_rows<T: Into<DownloadItem>>(result: Result<crate::api::types::ApiResponse<Vec<T>>, crate::api::ApiError>) -> Result<Vec<DownloadItem>, String> {
+    let response = result.map_err(|error| format_api_error(&error))?;
+    Ok(response.data.unwrap_or_default().into_iter().map(Into::into).collect())
+}
+
+fn replace_source(current: &mut Vec<DownloadItem>, kind: DownloadType, queued: bool, mut items: Vec<DownloadItem>) -> bool {
+    let from_source = |item: &DownloadItem| item.download_type == kind && item.queued == queued;
+    let mut seen = HashSet::new();
+    items.retain(|item| seen.insert(item.key()));
+
+    if current.iter().filter(|item| from_source(item)).eq(items.iter()) {
+        return false;
+    }
+
+    current.retain(|item| !from_source(item));
+    current.extend(items);
+    true
+}
+
+#[cfg(target_arch = "wasm32")]
+fn queued_rows(
+    result: Result<crate::api::types::ApiResponse<serde_json::Value>, crate::api::ApiError>,
+    kind: DownloadType,
+    legacy_key: &str,
+) -> Result<Vec<DownloadItem>, String> {
+    let response = result.map_err(|error| format_api_error(&error))?;
+    match response.data {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(data) => {
+            let rows = data.as_array().or_else(|| data.get(legacy_key).and_then(|rows| rows.as_array()))
+                .ok_or("Unexpected queued download response.")?;
+            rows.iter().map(|row| {
+                let id = row["id"].as_i64().and_then(|id| i32::try_from(id).ok())
+                    .ok_or("Queued download is missing its ID.")?;
+                let text = |field: &str| row[field].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
+                Ok(DownloadItem {
+                    id,
+                    queued: true,
+                    name: text("name_override").or_else(|| text("name")).unwrap_or_else(|| format!("Queued download #{id}")),
+                    size: row["size"].as_i64().unwrap_or_default(),
+                    created_at: text("created_at").unwrap_or_default(),
+                    status: "queued".to_owned(),
+                    download_type: kind,
+                    progress: 0.0,
+                    download_speed: 0,
+                    upload_speed: 0,
+                    active: false,
+                    files: Vec::new(),
+                    is_season: false,
+                    season_info: None,
+                    eta: None,
+                    total_downloaded: None,
+                    private: false,
+                    ratio: None,
+                    magnet: text("magnet"),
+                    source_url: text("original_url").or_else(|| text("link")),
+                    seeds: None,
+                    peers: None,
+                    hash: text("hash"),
+                })
+            }).collect()
+        }
+    }
+}
+
 #[component]
 pub fn DownloadsTable(
     downloads_signal: RwSignal<Vec<DownloadItem>>,
@@ -904,11 +1096,18 @@ pub fn DownloadsTable(
     let confirmation_state = use_confirmation();
     
     let downloads = downloads_signal;
+    #[cfg(target_arch = "wasm32")]
+    let loaded_account = StoredValue::new(stored_api_key());
+    #[cfg(target_arch = "wasm32")]
+    let account_api_key = move || {
+        let current = stored_api_key()?;
+        loaded_account.try_with_value(|account| (account.as_ref() == Some(&current)).then_some(current)).flatten()
+    };
     let loading = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let warnings = RwSignal::new(Vec::<String>::new());
-    let expanded_rows = RwSignal::new(std::collections::HashSet::<i32>::new());
-    let expanded_file_rows = RwSignal::new(std::collections::HashSet::<i32>::new());
+    let expanded_rows = RwSignal::new(std::collections::HashSet::<DownloadKey>::new());
+    let expanded_file_rows = RwSignal::new(std::collections::HashSet::<DownloadKey>::new());
     let is_blurred = RwSignal::new(false);
     
     let selection_state = RwSignal::new(SelectionState::default());
@@ -920,7 +1119,7 @@ pub fn DownloadsTable(
             let loaded_state = SelectionState::load_from_storage();
             let mut state = loaded_state;
             let current_downloads = downloads_clone.get_untracked();
-            let valid_ids: HashSet<i32> = current_downloads.iter().map(|d| d.id).collect();
+            let valid_ids: HashSet<DownloadKey> = current_downloads.iter().map(DownloadItem::key).collect();
             state.selected_items.retain(|id| valid_ids.contains(id));
             state.selected_files.retain(|item_id, _| valid_ids.contains(item_id));
             if state.selected_items.is_empty() && state.selected_files.is_empty() {
@@ -931,47 +1130,48 @@ pub fn DownloadsTable(
             selection_state_clone.set(state);
         });
     }
-    let show_bulk_actions = RwSignal::new(false);
+    let show_bulk_actions = move || selection_state.with(|state| state.has_selected_items() || state.has_selected_files());
     
     Effect::new(move |_| {
-        let current_downloads = downloads.get();
-        let valid_ids: HashSet<i32> = current_downloads.iter().map(|d| d.id).collect();
-        selection_state.update(|state| {
-            let had_selections = !state.selected_items.is_empty() || !state.selected_files.is_empty();
-            state.selected_items.retain(|id| valid_ids.contains(id));
-            state.selected_files.retain(|item_id, _| valid_ids.contains(item_id));
-            let has_selections = !state.selected_items.is_empty() || !state.selected_files.is_empty();
-            if had_selections && !has_selections {
-                state.clear();
-                state.save_to_storage();
-            } else if had_selections {
-                state.save_to_storage();
+        downloads.with(|items| {
+            if selection_state.with_untracked(|state| state.selected_items.is_empty() && state.selected_files.is_empty()) {
+                return;
             }
+            let valid_ids: HashSet<_> = items.iter().map(DownloadItem::key).collect();
+            selection_state.try_maybe_update(|state| {
+                let before = (state.selected_items.len(), state.selected_files.len());
+                state.selected_items.retain(|id| valid_ids.contains(id));
+                state.selected_files.retain(|id, _| valid_ids.contains(id));
+                let changed = before != (state.selected_items.len(), state.selected_files.len());
+                if changed {
+                    state.save_to_storage();
+                }
+                (changed, ())
+            });
         });
     });
-    
+
     let action_loading = RwSignal::new(std::collections::HashMap::<i32, String>::new()); 
     let bulk_download_loading = RwSignal::new(false);
     let bulk_delete_loading = RwSignal::new(false);
     let bulk_copy_loading = RwSignal::new(false);
     let action_errors = RwSignal::new(std::collections::HashMap::<i32, String>::new()); 
     
-    let open_dropdown = RwSignal::new(Option::<i32>::None);
+    let open_dropdown = RwSignal::new(Option::<DownloadKey>::None);
     
     let status_filter = RwSignal::new("all".to_string());
     let type_filter = RwSignal::new("all".to_string());
     let sort_by = RwSignal::new("date".to_string());
     let sort_order = RwSignal::new("desc".to_string());
     
-    let status_cache = Memo::new(move |_| {
-        let downloads = downloads.get();
-        downloads.iter().map(|download| {
-            let normalized = normalize_status(&download.status);
-            let priority = get_status_priority(&download.status);
-            (download.id, (normalized, priority))
-        }).collect::<std::collections::HashMap<i32, (String, u8)>>()
-    });
-    
+    let status_cache = Memo::new(move |_| downloads.with(|items| {
+        items.iter().map(|item| {
+            let normalized = normalize_status(&item.status);
+            let priority = status_priority(&normalized);
+            (item.key(), (normalized, priority))
+        }).collect::<HashMap<DownloadKey, (String, u8)>>()
+    }));
+
     let fetch_user_data_if_needed = {
         let user_data = user_data.clone();
         let user_loading = user_loading.clone();
@@ -983,7 +1183,7 @@ pub fn DownloadsTable(
                     spawn_local(async move {
                         if let Some(window) = web_sys::window() {
                             if let Ok(Some(storage)) = window.local_storage() {
-                                if let Ok(Some(api_key)) = storage.get_item("api_key") {
+                                if let Some(api_key) = account_api_key() {
                                     if !api_key.is_empty() {
                                         let client = TorboxClient::new(api_key);
                                         match client.get_user(Some(false)).await {
@@ -1013,7 +1213,7 @@ pub fn DownloadsTable(
             .map(|u| u.plan == 2)
             .unwrap_or(false)
     };
-    
+
     let get_plan_name = move |plan: i32| -> String {
         match plan {
             1 => "Essential".to_string(),
@@ -1023,589 +1223,92 @@ pub fn DownloadsTable(
         }
     };
 
-    let fetch_downloads = {
-        let notifications_clone = notifications.clone();
-        let loading_clone = loading.clone();
-        let error_clone = error.clone();
-        let warnings_clone = warnings.clone();
-        let downloads_clone = downloads.clone();
-        move || {
-            #[cfg(target_arch = "wasm32")]
-            {
-                let loading_local = loading_clone.clone();
-                let error_local = error_clone.clone();
-                let warnings_local = warnings_clone.clone();
-                let downloads_local = downloads_clone.clone();
-                let notifications_local = notifications_clone.clone();
-                
-                spawn_local(async move {
-                use wasm_bindgen_futures::JsFuture;
-                use web_sys::js_sys::Promise;
-                
-                async fn yield_to_browser() {
-                    if let Some(window) = web_sys::window() {
-                        let (tx, rx) = futures::channel::oneshot::channel();
-                        let closure = wasm_bindgen::closure::Closure::once(move || {
-                            let _ = tx.send(());
-                        });
-                        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                            closure.as_ref().unchecked_ref(),
-                            0
-                        );
-                        closure.forget();
-                        let _ = rx.await;
-                    }
-                }
-                
-                async fn yield_microtask() {
-                    let promise = Promise::resolve(&wasm_bindgen::JsValue::UNDEFINED);
-                    let _ = JsFuture::from(promise).await;
-                }
-                
-                yield_microtask().await;
-                
-                #[cfg(target_arch = "wasm32")]
-                let load_start_time = js_sys::Date::now();
-                #[cfg(not(target_arch = "wasm32"))]
-                let load_start_time = 0.0;
-                
-                loading_local.set(true);
-                error_local.set(None);
-                warnings_local.set(Vec::new());
-                
-                if let Some(window) = web_sys::window() {
-                    if let Ok(Some(storage)) = window.local_storage() {
-                        if let Ok(Some(api_key)) = storage.get_item("api_key") {
-                            if !api_key.is_empty() {
-                                let client = TorboxClient::new(api_key);
-                                let mut all_downloads = Vec::new();
-                                let mut api_errors = Vec::new();
-                                
-                                let torrents_future = client.get_torrent_list(None, Some(false), None, None);
-                                let web_downloads_future = client.get_web_download_list(None, Some(false), None, None);
-                                let usenet_future = client.get_usenet_download_list(None, Some(false), None, None);
-
-                                let queued_torrents_future = client.get_queued_downloads(Some("torrent".to_string()), None, Some(false), None, None);
-                                let queued_usenet_future = client.get_queued_downloads(Some("usenet".to_string()), None, Some(false), None, None);
-                                let queued_webdl_future = client.get_queued_downloads(Some("webdl".to_string()), None, Some(false), None, None);
-                                
-                                let (torrents_result, web_result, usenet_result, queued_torrents_result, queued_usenet_result, queued_webdl_result) = futures::join!(
-                                    torrents_future,
-                                    web_downloads_future,
-                                    usenet_future,
-                                    queued_torrents_future,
-                                    queued_usenet_future,
-                                    queued_webdl_future
-                                );
-                                
-                                const PROCESSING_YIELD: usize = 100;
-                                let mut total_processed = 0;
-                                
-                                match torrents_result {
-                                    Ok(response) => {
-                                        if let Some(data) = response.data {
-                                            for torrent in data {
-                                                all_downloads.push(DownloadItem::from(torrent));
-                                                total_processed += 1;
-                                                
-                                                if total_processed % PROCESSING_YIELD == 0 {
-                                                    yield_to_browser().await;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        log!("Torrent API error: {:?}", e);
-                                        api_errors.push(format!("Failed to fetch torrents: {}", e));
-                                    }
-                                }
-                                
-                                yield_to_browser().await;
-                                
-                                match web_result {
-                                    Ok(response) => {
-                                        if let Some(data) = response.data {
-                                            for web_dl in data {
-                                                all_downloads.push(DownloadItem::from(web_dl));
-                                                total_processed += 1;
-                                                
-                                                if total_processed % PROCESSING_YIELD == 0 {
-                                                    yield_to_browser().await;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let error_msg = format_api_error(&e);
-                                        log!("Web download API error: {:?}", e);
-                                        api_errors.push(format!("Failed to fetch web downloads: {}", error_msg));
-                                    }
-                                }
-                                
-                                yield_to_browser().await;
-                                
-                                match usenet_result {
-                                    Ok(response) => {
-                                        if let Some(data) = response.data {
-                                            for usenet in data {
-                                                all_downloads.push(DownloadItem::from(usenet));
-                                                total_processed += 1;
-                                                
-                                                if total_processed % PROCESSING_YIELD == 0 {
-                                                    yield_to_browser().await;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let error_msg = format_api_error(&e);
-                                        log!("Usenet API error: {:?}", e);
-                                        api_errors.push(format!("Failed to fetch usenet downloads: {}", error_msg));
-                                    }
-                                }
-                                
-                                yield_to_browser().await;
-                                
-
-                                match queued_torrents_result {
-                                    Ok(response) => {
-                                        if let Some(data) = response.data {
-                                            let torrents_array = if let Some(arr) = data.as_array() {
-                                                Some(arr.clone())
-                                            } else if let Ok(queued_data) = serde_json::from_value::<serde_json::Value>(data) {
-                                                queued_data.get("torrents").and_then(|v| v.as_array()).cloned()
-                                            } else {
-                                                None
-                                            };
-                                            
-                                            if let Some(torrents_array) = torrents_array {
-                                                for item in torrents_array {
-                                                    if let Ok(mut torrent) = serde_json::from_value::<Torrent>(item.clone()) {
-                                                        torrent.download_state = "queued".to_string();
-                                                        all_downloads.push(DownloadItem::from(torrent));
-                                                        total_processed += 1;
-                                                        if total_processed % PROCESSING_YIELD == 0 {
-                                                            yield_to_browser().await;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let error_msg = format_api_error(&e);
-                                        log!("Queued torrents API error: {:?}", e);
-                                        api_errors.push(format!("Failed to fetch queued torrents: {}", error_msg));
-                                    }
-                                }
-                                
-                                yield_to_browser().await;
-                                
-                                match queued_usenet_result {
-                                    Ok(response) => {
-                                        if let Some(data) = response.data {
-                                            let usenet_array = if let Some(arr) = data.as_array() {
-                                                Some(arr.clone())
-                                            } else if let Ok(queued_data) = serde_json::from_value::<serde_json::Value>(data) {
-                                                queued_data.get("usenet").and_then(|v| v.as_array()).cloned()
-                                            } else {
-                                                None
-                                            };
-                                            
-                                            if let Some(usenet_array) = usenet_array {
-                                                for item in usenet_array {
-                                                    if let Ok(mut usenet) = serde_json::from_value::<UsenetDownload>(item.clone()) {
-                                                        usenet.download_state = "queued".to_string();
-                                                        all_downloads.push(DownloadItem::from(usenet));
-                                                        total_processed += 1;
-                                                        if total_processed % PROCESSING_YIELD == 0 {
-                                                            yield_to_browser().await;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let error_msg = format_api_error(&e);
-                                        log!("Queued usenet API error: {:?}", e);
-                                        api_errors.push(format!("Failed to fetch queued usenet downloads: {}", error_msg));
-                                    }
-                                }
-                                
-                                yield_to_browser().await;
-                                
-                                match queued_webdl_result {
-                                    Ok(response) => {
-                                        if let Some(data) = response.data {
-                                            let webdl_array = if let Some(arr) = data.as_array() {
-                                                Some(arr.clone())
-                                            } else if let Ok(queued_data) = serde_json::from_value::<serde_json::Value>(data) {
-                                                queued_data.get("webdl").and_then(|v| v.as_array()).cloned()
-                                            } else {
-                                                None
-                                            };
-                                            
-                                            if let Some(webdl_array) = webdl_array {
-                                                for item in webdl_array {
-                                                    if let Ok(mut web_dl) = serde_json::from_value::<WebDownload>(item.clone()) {
-                                                        web_dl.download_state = "queued".to_string();
-                                                        web_dl.active = false;
-                                                        all_downloads.push(DownloadItem::from(web_dl));
-                                                        total_processed += 1;
-                                                        if total_processed % PROCESSING_YIELD == 0 {
-                                                            yield_to_browser().await;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let error_msg = format_api_error(&e);
-                                        log!("Queued web downloads API error: {:?}", e);
-                                        api_errors.push(format!("Failed to fetch queued web downloads: {}", error_msg));
-                                    }
-                                }
-                                
-                                if !api_errors.is_empty() {
-                                    if all_downloads.is_empty() {
-                                        let error_msg = api_errors.join("; ");
-                                        error_local.set(Some(error_msg.clone()));
-                                        notifications_local.error(format!("Failed to fetch downloads: {}", error_msg));
-                                    } else {
-                                        warnings_local.set(api_errors.clone());
-                                        for error_msg in api_errors {
-                                            notifications_local.warning(error_msg);
-                                        }
-                                        log!("Partial API failures: {}", warnings_local.get().join("; "));
-                                    }
-                                }
-                                
-                                #[cfg(target_arch = "wasm32")]
-                                {
-                                    let load_end_time = js_sys::Date::now();
-                                    let _load_duration_ms = load_end_time - load_start_time;
-                                    let item_count = all_downloads.len();
-                                    
-                                    let render_start_time = js_sys::Date::now();
-                                    
-                                    downloads_local.set(all_downloads);
-                                    loading_local.set(false);
-                                    
-                                    yield_to_browser().await;
-                                    yield_microtask().await;
-                                    
-                                    let render_end_time = js_sys::Date::now();
-                                    let _render_duration_ms = render_end_time - render_start_time;
-                                    let _total_duration_ms = render_end_time - load_start_time;
-                                    let _item_count = item_count;
-                                }
-                                #[cfg(not(target_arch = "wasm32"))]
-                                {
-                                    downloads_local.set(all_downloads);
-                                    loading_local.set(false);
-                                }
-                            } else {
-                                error_local.set(Some("No API key found".to_string()));
-                                loading_local.set(false);
-                            }
-                        } else {
-                            error_local.set(Some("Failed to access localStorage".to_string()));
-                            loading_local.set(false);
+    let fetch_downloads = move || {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if loading.get_untracked() {
+                return;
+            }
+            let Some(api_key) = account_api_key() else {
+                error.set(Some("Sign in again to load downloads.".to_owned()));
+                return;
+            };
+            loading.set(true);
+            spawn_local(async move {
+                let client = TorboxClient::new(api_key);
+                let client = &client;
+                use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
+                let mut sources = FuturesUnordered::from_iter([
+                    async {
+                        let result = collect_pages(|offset, limit| async move {
+                            active_rows(client.get_torrent_list(None, Some(false), Some(offset), Some(limit)).await)
+                        }).await;
+                        (DownloadType::Torrent, false, "torrents", result)
+                    }.boxed_local(),
+                    async {
+                        let result = collect_pages(|offset, limit| async move {
+                            active_rows(client.get_web_download_list(None, Some(false), Some(offset), Some(limit)).await)
+                        }).await;
+                        (DownloadType::WebDownload, false, "web downloads", result)
+                    }.boxed_local(),
+                    async {
+                        let result = collect_pages(|offset, limit| async move {
+                            active_rows(client.get_usenet_download_list(None, Some(false), Some(offset), Some(limit)).await)
+                        }).await;
+                        (DownloadType::Usenet, false, "Usenet downloads", result)
+                    }.boxed_local(),
+                    async {
+                        let result = collect_pages(|offset, limit| async move {
+                            let page = client.get_queued_downloads(Some("torrent".to_owned()), None, Some(false), Some(offset), Some(limit)).await;
+                            queued_rows(page, DownloadType::Torrent, "torrents")
+                        }).await;
+                        (DownloadType::Torrent, true, "queued torrents", result)
+                    }.boxed_local(),
+                    async {
+                        let result = collect_pages(|offset, limit| async move {
+                            let page = client.get_queued_downloads(Some("webdl".to_owned()), None, Some(false), Some(offset), Some(limit)).await;
+                            queued_rows(page, DownloadType::WebDownload, "webdl")
+                        }).await;
+                        (DownloadType::WebDownload, true, "queued web downloads", result)
+                    }.boxed_local(),
+                    async {
+                        let result = collect_pages(|offset, limit| async move {
+                            let page = client.get_queued_downloads(Some("usenet".to_owned()), None, Some(false), Some(offset), Some(limit)).await;
+                            queued_rows(page, DownloadType::Usenet, "usenet")
+                        }).await;
+                        (DownloadType::Usenet, true, "queued Usenet downloads", result)
+                    }.boxed_local(),
+                ]);
+                let mut messages = Vec::new();
+                while let Some((kind, queued, label, result)) = sources.next().await {
+                    match result {
+                        Ok(items) => {
+                            error.try_set(None);
+                            downloads.try_maybe_update(|current| (replace_source(current, kind, queued, items), ()));
                         }
-                    } else {
-                        error_local.set(Some("Failed to access localStorage".to_string()));
-                        loading_local.set(false);
+                        Err(message) => messages.push(format!("Could not refresh {label}: {message}")),
                     }
-                } else {
-                    error_local.set(Some("Failed to access window".to_string()));
-                    notifications_local.error("Failed to access window".to_string());
-                    loading_local.set(false);
                 }
-                });
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                loading_clone.set(true);
-                error_clone.set(None);
-                warnings_clone.set(Vec::new());
-                loading_clone.set(false);
-            }
+                if downloads.try_with(Vec::is_empty) == Some(true) && messages.len() == 6 {
+                    error.try_set(Some(messages.join(". ")));
+                    warnings.try_set(Vec::new());
+                } else {
+                    error.try_set(None);
+                    warnings.try_set(messages);
+                }
+                loading.try_set(false);
+            });
         }
     };
-
-    let fetch_downloads_clone = fetch_downloads.clone();
+    Effect::new(move |_| fetch_downloads());
     #[cfg(target_arch = "wasm32")]
-    {
-        spawn_local(async move {
-            use wasm_bindgen_futures::JsFuture;
-            use web_sys::js_sys::Promise;
-            
-            let promise = Promise::resolve(&wasm_bindgen::JsValue::UNDEFINED);
-            let _ = JsFuture::from(promise).await;
-            
-            let promise2 = Promise::resolve(&wasm_bindgen::JsValue::UNDEFINED);
-            let _ = JsFuture::from(promise2).await;
-            
-            fetch_downloads_clone();
-        });
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        fetch_downloads();
-    }
-    
-    #[cfg(target_arch = "wasm32")]
-    {
-        let downloads_poll = downloads.clone();
-        spawn_local(async move {
-            use wasm_bindgen_futures::JsFuture;
-            use web_sys::js_sys::Promise;
-            
-            let promise = Promise::new(&mut |resolve, _| {
-                if let Some(window) = web_sys::window() {
-                    let closure = wasm_bindgen::closure::Closure::once(move || {
-                        resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
-                    });
-                    let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                        closure.as_ref().unchecked_ref(),
-                        10000,
-                    );
-                    closure.forget();
-                }
-            });
-            let _ = JsFuture::from(promise).await;
-            
-            loop {
-                let document_hidden = web_sys::window()
-                    .and_then(|w| w.document())
-                    .map(|d| d.hidden())
-                    .unwrap_or(false);
+    leptos_use::use_interval_fn(move || {
+        if web_sys::window().and_then(|window| window.document()).is_some_and(|doc| !doc.hidden()) {
+            fetch_downloads();
+        }
+    }, 10_000);
 
-                if document_hidden {
-                    loop {
-                        let promise = Promise::new(&mut |resolve, _| {
-                            if let Some(window) = web_sys::window() {
-                                let closure = wasm_bindgen::closure::Closure::once(move || {
-                                    resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
-                                });
-                                let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                    closure.as_ref().unchecked_ref(),
-                                    1_000,
-                                );
-                                closure.forget();
-                            }
-                        });
-                        let _ = JsFuture::from(promise).await;
-                        let still_hidden = web_sys::window()
-                            .and_then(|w| w.document())
-                            .map(|d| d.hidden())
-                            .unwrap_or(false);
-                        if !still_hidden {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-
-                if let Some(window) = web_sys::window() {
-                    if let Ok(Some(storage)) = window.local_storage() {
-                        if let Ok(Some(api_key)) = storage.get_item("api_key") {
-                            if !api_key.is_empty() {
-                                let api_key_clone = api_key.clone();
-                                let client = TorboxClient::new(api_key_clone);
-                                
-                                let torrents_future = client.get_torrent_list(None, Some(false), None, None);
-                                let web_downloads_future = client.get_web_download_list(None, Some(false), None, None);
-                                let usenet_future = client.get_usenet_download_list(None, Some(false), None, None);
-
-                                let queued_torrents_future = client.get_queued_downloads(Some("torrent".to_string()), None, Some(false), None, None);
-                                let queued_usenet_future = client.get_queued_downloads(Some("usenet".to_string()), None, Some(false), None, None);
-                                let queued_webdl_future = client.get_queued_downloads(Some("webdl".to_string()), None, Some(false), None, None);
-                                
-                                let (torrents_result, web_result, usenet_result, queued_torrents_result, queued_usenet_result, queued_webdl_result) = futures::join!(
-                                    torrents_future,
-                                    web_downloads_future,
-                                    usenet_future,
-                                    queued_torrents_future,
-                                    queued_usenet_future,
-                                    queued_webdl_future
-                                );
-                                
-                                downloads_poll.update(|downloads| {
-                                    let mut current_map: std::collections::HashMap<(i32, DownloadType), usize> = std::collections::HashMap::new();
-                                    for (idx, item) in downloads.iter().enumerate() {
-                                        current_map.insert((item.id, item.download_type.clone()), idx);
-                                    }
-                                    
-                                    let mut seen_ids: std::collections::HashSet<(i32, DownloadType)> = std::collections::HashSet::new();
-                                
-                                    if let Ok(response) = torrents_result {
-                                        if let Some(data) = response.data {
-                                            for torrent in data {
-                                                let item = DownloadItem::from(torrent);
-                                                let key = (item.id, item.download_type.clone());
-                                                seen_ids.insert(key.clone());
-                                                
-                                                if let Some(&idx) = current_map.get(&key) {
-                                                    downloads[idx] = item;
-                                                } else {
-                                                    downloads.push(item);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    
-                                    if let Ok(response) = web_result {
-                                        if let Some(data) = response.data {
-                                            for web_dl in data {
-                                                let item = DownloadItem::from(web_dl);
-                                                let key = (item.id, item.download_type.clone());
-                                                seen_ids.insert(key.clone());
-                                                
-                                                if let Some(&idx) = current_map.get(&key) {
-                                                    downloads[idx] = item;
-                                                } else {
-                                                    downloads.push(item);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    
-                                    if let Ok(response) = usenet_result {
-                                        if let Some(data) = response.data {
-                                            for usenet in data {
-                                                let item = DownloadItem::from(usenet);
-                                                let key = (item.id, item.download_type.clone());
-                                                seen_ids.insert(key.clone());
-                                                
-                                                if let Some(&idx) = current_map.get(&key) {
-                                                    downloads[idx] = item;
-                                                } else {
-                                                    downloads.push(item);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    
-                                    if let Ok(response) = queued_torrents_result {
-                                        if let Some(data) = response.data {
-                                            let torrents_array = if let Some(arr) = data.as_array() {
-                                                Some(arr.clone())
-                                            } else if let Ok(queued_data) = serde_json::from_value::<serde_json::Value>(data) {
-                                                queued_data.get("torrents").and_then(|v| v.as_array()).cloned()
-                                            } else {
-                                                None
-                                            };
-                                            
-                                            if let Some(torrents_array) = torrents_array {
-                                                for item in torrents_array {
-                                                    if let Ok(mut torrent) = serde_json::from_value::<Torrent>(item.clone()) {
-                                                        torrent.download_state = "queued".to_string();
-                                                        let item = DownloadItem::from(torrent);
-                                                        let key = (item.id, item.download_type.clone());
-                                                        seen_ids.insert(key.clone());
-                                                        
-                                                        if let Some(&idx) = current_map.get(&key) {
-                                                            downloads[idx] = item;
-                                                        } else {
-                                                            downloads.push(item);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    
-                                    if let Ok(response) = queued_usenet_result {
-                                        if let Some(data) = response.data {
-                                            let usenet_array = if let Some(arr) = data.as_array() {
-                                                Some(arr.clone())
-                                            } else if let Ok(queued_data) = serde_json::from_value::<serde_json::Value>(data) {
-                                                queued_data.get("usenet").and_then(|v| v.as_array()).cloned()
-                                            } else {
-                                                None
-                                            };
-                                            
-                                            if let Some(usenet_array) = usenet_array {
-                                                for item in usenet_array {
-                                                    if let Ok(mut usenet) = serde_json::from_value::<UsenetDownload>(item.clone()) {
-                                                        usenet.download_state = "queued".to_string();
-                                                        let item = DownloadItem::from(usenet);
-                                                        let key = (item.id, item.download_type.clone());
-                                                        seen_ids.insert(key.clone());
-                                                        
-                                                        if let Some(&idx) = current_map.get(&key) {
-                                                            downloads[idx] = item;
-                                                        } else {
-                                                            downloads.push(item);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    
-                                    if let Ok(response) = queued_webdl_result {
-                                        if let Some(data) = response.data {
-                                            let webdl_array = if let Some(arr) = data.as_array() {
-                                                Some(arr.clone())
-                                            } else if let Ok(queued_data) = serde_json::from_value::<serde_json::Value>(data) {
-                                                queued_data.get("webdl").and_then(|v| v.as_array()).cloned()
-                                            } else {
-                                                None
-                                            };
-                                            
-                                            if let Some(webdl_array) = webdl_array {
-                                                for item in webdl_array {
-                                                    if let Ok(mut web_dl) = serde_json::from_value::<WebDownload>(item.clone()) {
-                                                        web_dl.download_state = "queued".to_string();
-                                                        web_dl.active = false;
-                                                        let item = DownloadItem::from(web_dl);
-                                                        let key = (item.id, item.download_type.clone());
-                                                        seen_ids.insert(key.clone());
-                                                        
-                                                        if let Some(&idx) = current_map.get(&key) {
-                                                            downloads[idx] = item;
-                                                        } else {
-                                                            downloads.push(item);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    
-                                    downloads.retain(|item| {
-                                        seen_ids.contains(&(item.id, item.download_type.clone()))
-                                    });
-                                });
-                            }
-                        }
-                    }
-                }
-                
-                let poll_interval = 10000;
-                
-                let promise = Promise::new(&mut |resolve, _| {
-                    if let Some(window) = web_sys::window() {
-                        let closure = wasm_bindgen::closure::Closure::once(move || {
-                            resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
-                        });
-                        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                            closure.as_ref().unchecked_ref(),
-                            poll_interval,
-                        );
-                        closure.forget();
-                    }
-                });
-                let _ = JsFuture::from(promise).await;
-            }
-        });
-    }
-
-    let toggle_expansion = move |id: i32| {
+    let toggle_expansion = move |id: DownloadKey| {
         let mut expanded = expanded_rows.get();
         if expanded.contains(&id) {
             expanded.remove(&id);
@@ -1617,7 +1320,7 @@ pub fn DownloadsTable(
 
     let toggle_file_expansion = {
         let expanded_file_rows = expanded_file_rows.clone();
-        move |id: i32| {
+        move |id: DownloadKey| {
             let mut expanded = expanded_file_rows.get();
             if expanded.contains(&id) {
                 expanded.remove(&id);
@@ -1647,15 +1350,15 @@ pub fn DownloadsTable(
                     
                     let current_downloads = downloads_clone.get_untracked();
                     let mut expanded = expanded_file_rows_clone.get_untracked();
-                    let downloads_with_files: Vec<i32> = current_downloads.iter()
+                    let downloads_with_files: Vec<DownloadKey> = current_downloads.iter()
                         .filter(|d| !d.files.is_empty())
-                        .map(|d| d.id)
+                        .map(DownloadItem::key)
                         .collect();
                     
                     let all_expanded = downloads_with_files.iter().all(|id| expanded.contains(id));
                     
                     const BATCH_SIZE: usize = 50;
-                    let chunks: Vec<&[i32]> = downloads_with_files.chunks(BATCH_SIZE).collect();
+                    let chunks: Vec<&[DownloadKey]> = downloads_with_files.chunks(BATCH_SIZE).collect();
                     let total_chunks = chunks.len();
                     
                     if all_expanded {
@@ -1687,9 +1390,9 @@ pub fn DownloadsTable(
             {
                 let current_downloads = downloads.get();
                 let mut expanded = expanded_file_rows.get();
-                let downloads_with_files: Vec<i32> = current_downloads.iter()
+                let downloads_with_files: Vec<DownloadKey> = current_downloads.iter()
                     .filter(|d| !d.files.is_empty())
-                    .map(|d| d.id)
+                    .map(DownloadItem::key)
                     .collect();
                 
                 let all_expanded = downloads_with_files.iter().all(|id| expanded.contains(id));
@@ -1709,127 +1412,105 @@ pub fn DownloadsTable(
     };
 
     let filtered_downloads = Memo::new(move |_| {
-        let mut filtered = downloads.get();
-        let status_filter_val = status_filter.get();
-        let type_filter_val = type_filter.get();
-        let sort_by_val = sort_by.get();
-        let sort_order_val = sort_order.get();
-        
-        if status_filter_val != "all" {
-            let filter_status = status_filter_val.to_lowercase();
-            let cache = status_cache.get();
-            filtered.retain(|download| {
-                let normalized = cache.get(&download.id)
-                    .map(|(n, _)| n.clone())
-                    .unwrap_or_else(|| normalize_status(&download.status));
-                let normalized_lower = normalized.to_lowercase();
-                
-                if normalized_lower == filter_status {
-                    return true;
-                }
-                
-                if filter_status == "cached" && (normalized_lower == "cached" || normalized_lower == "completed") {
-                    return true;
-                }
-                
-                if filter_status == "inactive" {
-                    if normalized_lower == "paused" || normalized_lower == "stalled" || normalized_lower == "failed" || normalized_lower == "inactive" || normalized_lower == "unknown" || normalized_lower == "expired" {
-                        return true;
-                    }
-                    if normalized_lower != "completed" && normalized_lower != "cached" && normalized_lower != "downloading" && normalized_lower != "seeding" && normalized_lower != "queued" {
-                        return true;
-                    }
-                }
-                
-                false
-            });
-        }
-        
-        if type_filter_val != "all" {
-            filtered.retain(|download| {
-                match type_filter_val.as_str() {
-                    "torrent" => download.download_type == DownloadType::Torrent,
-                    "web" => download.download_type == DownloadType::WebDownload,
-                    "usenet" => download.download_type == DownloadType::Usenet,
+        let filter_status = status_filter.get().to_lowercase();
+        let filter_type = type_filter.get();
+        let sort = sort_by.get();
+        let descending = sort_order.get() == "desc";
+
+        status_cache.with(|cache| downloads.with(|items| {
+            let mut indices: Vec<_> = items.iter().enumerate().filter_map(|(index, item)| {
+                let type_matches = match filter_type.as_str() {
+                    "torrent" => item.download_type == DownloadType::Torrent,
+                    "web" => item.download_type == DownloadType::WebDownload,
+                    "usenet" => item.download_type == DownloadType::Usenet,
                     _ => true,
+                };
+                let status_matches = filter_status == "all" || cache.get(&item.key()).is_some_and(|(name, _)| {
+                    let normalized = name.to_lowercase();
+                    normalized == filter_status
+                        || (filter_status == "cached" && normalized == "completed")
+                        || (filter_status == "inactive" && !matches!(normalized.as_str(),
+                            "completed" | "cached" | "downloading" | "seeding" | "queued"))
+                });
+                (type_matches && status_matches).then_some(index)
+            }).collect();
+
+            if sort == "status" {
+                let status_key = |index: &usize| cache.get(&items[*index].key())
+                    .map(|(name, priority)| (*priority, name.as_str()));
+                if descending {
+                    indices.sort_by_cached_key(|index| std::cmp::Reverse(status_key(index)));
+                } else {
+                    indices.sort_by_cached_key(status_key);
                 }
-            });
-        }
-        
-        let is_desc = sort_order_val == "desc";
-        filtered.sort_by(|a, b| {
-            match sort_by_val.as_str() {
-                "name" => {
-                    let result = a.name.cmp(&b.name);
-                    if is_desc { result.reverse() } else { result }
-                }
-                "size" => {
-                    let result = a.size.cmp(&b.size);
-                    if is_desc { result.reverse() } else { result }
-                }
-                "progress" => {
-                    let result = a.progress.partial_cmp(&b.progress).unwrap_or(std::cmp::Ordering::Equal);
-                    if is_desc { result.reverse() } else { result }
-                }
-                "status" => {
-                    let cache = status_cache.get();
-                    let a_priority = cache.get(&a.id).map(|(_, p)| *p).unwrap_or_else(|| get_status_priority(&a.status));
-                    let b_priority = cache.get(&b.id).map(|(_, p)| *p).unwrap_or_else(|| get_status_priority(&b.status));
-                    let result = a_priority.cmp(&b_priority);
-                    if result == std::cmp::Ordering::Equal {
-                        let a_normalized = cache.get(&a.id).map(|(n, _)| n.clone()).unwrap_or_else(|| normalize_status(&a.status));
-                        let b_normalized = cache.get(&b.id).map(|(n, _)| n.clone()).unwrap_or_else(|| normalize_status(&b.status));
-                        let name_result = a_normalized.cmp(&b_normalized);
-                        if is_desc { name_result.reverse() } else { name_result }
-                    } else {
-                        if is_desc { result.reverse() } else { result }
-                    }
-                }
-                "queued" => {
-                    let a_is_queued = a.status.to_lowercase() == "queued";
-                    let b_is_queued = b.status.to_lowercase() == "queued";
-                    match (a_is_queued, b_is_queued) {
-                        (true, false) => if is_desc { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less },
-                        (false, true) => if is_desc { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater },
-                        _ => {
-                            let result = a.created_at.cmp(&b.created_at);
-                            if is_desc { result.reverse() } else { result }
-                        }
-                    }
-                }
-                "type" => {
-                    let result = a.download_type.to_string().cmp(&b.download_type.to_string());
-                    if is_desc { result.reverse() } else { result }
-                }
-                _ => {
-                    let result = a.created_at.cmp(&b.created_at);
-                    if is_desc { result.reverse() } else { result }
-                }
+                return indices;
             }
-        });
-        
-        filtered
+
+            indices.sort_by(|&left, &right| {
+                let a = &items[left];
+                let b = &items[right];
+                let result = match sort.as_str() {
+                    "name" => a.name.cmp(&b.name),
+                    "size" => a.size.cmp(&b.size),
+                    "progress" => a.progress.partial_cmp(&b.progress).unwrap_or(std::cmp::Ordering::Equal),
+                    "queued" => a.status.eq_ignore_ascii_case("queued")
+                        .cmp(&b.status.eq_ignore_ascii_case("queued")).reverse()
+                        .then_with(|| a.created_at.cmp(&b.created_at)),
+                    "type" => a.download_type.to_string().cmp(&b.download_type.to_string()),
+                    _ => a.created_at.cmp(&b.created_at),
+                };
+                if descending { result.reverse() } else { result }
+            });
+
+            indices
+        }))
     });
 
-    let toggle_item_selection = move |item_id: i32| {
+    let page_index = RwSignal::new(0usize);
+    let render_limit = RwSignal::new((0u64, DOWNLOADS_PAGE_SIZE));
+    Effect::new(move |_| {
+        status_filter.track();
+        type_filter.track();
+        sort_by.track();
+        sort_order.track();
+        page_index.set(0);
+    });
+    let page_range = Memo::new(move |_| {
+        let total = filtered_downloads.with(Vec::len);
+        let last_page = total.saturating_sub(1) / DOWNLOADS_PAGE_SIZE;
+        let page = page_index.get().min(last_page);
+        let start = page * DOWNLOADS_PAGE_SIZE;
+        (start, (start + DOWNLOADS_PAGE_SIZE).min(total), total)
+    });
+    let visible_downloads = Memo::new(move |_| {
+        let (start, end, _) = page_range.get();
+        filtered_downloads.with(|indices| downloads.with(|items| {
+            indices[start..end].iter().map(|&index| items[index].clone()).collect::<Vec<_>>()
+        }))
+    });
+
+    let next_revision = AtomicUsize::new(0);
+    let rendered_downloads = Memo::new(move |previous: Option<&Vec<RenderedDownload>>| {
+        visible_downloads.with(|items| {
+            reconcile_rendered_downloads(previous.map(Vec::as_slice).unwrap_or_default(), items, &next_revision)
+        })
+    });
+
+    let toggle_item_selection = move |item_id: DownloadKey| {
         selection_state.update(|state| {
             state.toggle_item(item_id);
             state.save_to_storage();
         });
         
-        let new_state = selection_state.get();
-        show_bulk_actions.set(new_state.has_selected_items() || new_state.has_selected_files());
     };
 
     let toggle_select_all = move || {
-        let filtered = filtered_downloads.get();
+        let filtered = visible_downloads.get();
         selection_state.update(|state| {
             state.toggle_all_items(&filtered);
             state.save_to_storage();
         });
         
-        let new_state = selection_state.get();
-        show_bulk_actions.set(new_state.has_selected_items() || new_state.has_selected_files());
     };
 
     let clear_selection = move || {
@@ -1837,10 +1518,9 @@ pub fn DownloadsTable(
             state.clear();
             state.save_to_storage();
         });
-        show_bulk_actions.set(false);
     };
 
-    let toggle_dropdown = move |download_id: i32| {
+    let toggle_dropdown = move |download_id: DownloadKey| {
         let current = open_dropdown.get();
         if current == Some(download_id) {
             open_dropdown.set(None);
@@ -1854,15 +1534,15 @@ pub fn DownloadsTable(
     };
 
     let is_all_selected = move || {
-        let filtered = filtered_downloads.get();
+        let filtered = visible_downloads.get();
         let state = selection_state.get();
-        !filtered.is_empty() && state.selected_items.len() == filtered.len()
+        !filtered.is_empty() && filtered.iter().all(|item| state.is_item_selected(item.key()))
     };
 
     let is_partially_selected = move || {
-        let filtered = filtered_downloads.get();
+        let filtered = visible_downloads.get();
         let state = selection_state.get();
-        !filtered.is_empty() && !state.selected_items.is_empty() && state.selected_items.len() < filtered.len()
+        !filtered.is_empty() && filtered.iter().any(|item| state.is_item_selected(item.key())) && !filtered.iter().all(|item| state.is_item_selected(item.key()))
     };
 
     let handle_download = {
@@ -1883,7 +1563,7 @@ pub fn DownloadsTable(
                     });
                     if let Some(window) = web_sys::window() {
                         if let Ok(Some(storage)) = window.local_storage() {
-                            if let Ok(Some(api_key)) = storage.get_item("api_key") {
+                            if let Some(api_key) = account_api_key() {
                                 if !api_key.is_empty() {
                                     let origin = match window.location().origin() {
                                         Ok(orig) => orig,
@@ -1904,7 +1584,7 @@ pub fn DownloadsTable(
                                     
                                     let file_ids_to_download: Vec<i32> = if file_id.is_none() {
                                         let downloads_list = downloads_ref.get_untracked();
-                                        if let Some(download) = downloads_list.iter().find(|d| d.id == id) {
+                                        if let Some(download) = downloads_list.iter().find(|d| d.id == id && d.download_type == download_type && !d.queued) {
                                             let media_files = get_media_files(&download.files);
                                             if !media_files.is_empty() {
                                                 media_files.iter().map(|f| f.id).collect()
@@ -2185,189 +1865,45 @@ pub fn DownloadsTable(
         }
     };
 
+    let deleting = RwSignal::new(HashSet::<DownloadKey>::new());
     let handle_delete = {
-        let action_loading_clone = action_loading.clone();
-        let action_errors_clone = action_errors.clone();
-        let downloads_clone = downloads.clone();
-        let notifications_clone = notifications.clone();
-        let confirmation_state_clone = confirmation_state.clone();
-        let selection_state_clone = selection_state.clone();
-        move |id: i32, download_type: DownloadType| {
-            let download_name = downloads_clone.get()
-                .iter()
-                .find(|d| d.id == id && d.download_type == download_type)
-                .map(|d| d.name.clone())
-                .unwrap_or_else(|| format!("Download #{}", id));
-            
-            let download_type_name = match download_type {
-                DownloadType::Torrent => "torrent",
-                DownloadType::WebDownload => "web download",
-                DownloadType::Usenet => "usenet download",
-            };
-            
-            let title = format!("Delete {}", download_type_name);
-            let message = format!("Are you sure you want to delete \"{}\"? This action cannot be undone.", download_name);
-            
-            let action_loading_local = action_loading_clone.clone();
-            let action_errors_local = action_errors_clone.clone();
-            let downloads_local = downloads_clone.clone();
-            let notifications_local = notifications_clone.clone();
-            
+        let notifications = notifications.clone();
+        let confirmation_state = confirmation_state.clone();
+        move |item: DownloadItem| {
+            let notifications = notifications.clone();
+            let key = item.key();
             show_confirmation(
-                confirmation_state_clone,
-                title,
-                message,
+                confirmation_state,
+                "Delete download".to_owned(),
+                format!("Permanently delete \"{}\"?", item.name),
                 move || {
-                    let id_clone = id;
-                    let download_type_clone = download_type.clone();
-                    let action_loading_local = action_loading_clone.clone();
-                    let action_errors_local = action_errors_clone.clone();
-                    let downloads_local = downloads_clone.clone();
-                    let notifications_local = notifications_clone.clone();
-                    let selection_state_for_delete = selection_state_clone.clone();
                     #[cfg(target_arch = "wasm32")]
                     {
-                        spawn_local(async move {
-                            if let Some(window) = web_sys::window() {
-                                if let Ok(Some(storage)) = window.local_storage() {
-                                    if let Ok(Some(api_key)) = storage.get_item("api_key") {
-                                        if !api_key.is_empty() {
-                                            let client = TorboxClient::new(api_key.clone());
-                                            
-                                            action_loading_local.update(|loading_map| {
-                                                loading_map.insert(id_clone, "delete".to_string());
-                                            });
-                                            
-                                            let result = match download_type_clone {
-                                                DownloadType::Torrent => {
-                                                    client.control_torrent("delete".to_string(), id_clone, false).await
-                                                }
-                                                DownloadType::WebDownload => {
-                                                    client.control_web_download("delete".to_string(), id_clone, false).await
-                                                }
-                                                DownloadType::Usenet => {
-                                                    client.control_usenet_download("delete".to_string(), id_clone, false).await
-                                                }
-                                            };
-                                            
-                                            match result {
-                                                Ok(_) => {
-                                                    log!("Delete request successful for ID: {}, polling until removed", id_clone);
-                                                    
-                                                    let mut poll_count = 0;
-                                                    const MAX_POLLS: i32 = 30;
-                                                    
-                                                    loop {
-                                                        let still_exists = match download_type_clone {
-                                                            DownloadType::Torrent => {
-                                                                client.get_torrent_list(Some(id_clone), Some(false), None, None).await
-                                                                    .ok()
-                                                                    .and_then(|r| r.data)
-                                                                    .map(|list| !list.is_empty())
-                                                                    .unwrap_or(false)
-                                                            }
-                                                            DownloadType::WebDownload => {
-                                                                client.get_web_download_list(Some(id_clone), Some(false), None, None).await
-                                                                    .ok()
-                                                                    .and_then(|r| r.data)
-                                                                    .map(|list| !list.is_empty())
-                                                                    .unwrap_or(false)
-                                                            }
-                                                            DownloadType::Usenet => {
-                                                                client.get_usenet_download_list(Some(id_clone), Some(false), None, None).await
-                                                                    .ok()
-                                                                    .and_then(|r| r.data)
-                                                                    .map(|list| !list.is_empty())
-                                                                    .unwrap_or(false)
-                                                            }
-                                                        };
-                                                        
-                                                        if !still_exists {
-                                                            downloads_local.update(|downloads| {
-                                                                downloads.retain(|item| !(item.id == id_clone && item.download_type == download_type_clone));
-                                                            });
-                                                            
-                                                            action_loading_local.update(|loading_map| {
-                                                                loading_map.remove(&id_clone);
-                                                            });
-                                                            
-                                                            let download_type_name = match download_type_clone {
-                                                                DownloadType::Torrent => "torrent",
-                                                                DownloadType::WebDownload => "web download",
-                                                                DownloadType::Usenet => "usenet download",
-                                                            };
-                                                            notifications_local.success(format!("{} deleted successfully", download_type_name));
-                                                            log!("Item {} removed from table", id_clone);
-                                                            
-                                                            let selection_state_cleanup = selection_state_for_delete.clone();
-                                                            selection_state_cleanup.update(|state| {
-                                                                state.selected_items.remove(&id_clone);
-                                                                state.selected_files.remove(&id_clone);
-                                                                if state.selected_items.is_empty() && state.selected_files.is_empty() {
-                                                                    state.clear();
-                                                                    state.save_to_storage();
-                                                                } else {
-                                                                    state.save_to_storage();
-                                                                }
-                                                            });
-                                                            
-                                                            break;
-                                                        }
-                                                        
-                                                        poll_count += 1;
-                                                        if poll_count >= MAX_POLLS {
-                                                            log!("Max polls reached for delete, removing loading state");
-                                                            action_loading_local.update(|loading_map| {
-                                                                loading_map.remove(&id_clone);
-                                                            });
-                                                            break;
-                                                        }
-                                                        
-                                                        let promise = web_sys::js_sys::Promise::new(&mut |resolve, _| {
-                                                            if let Some(window) = web_sys::window() {
-                                                                let closure = wasm_bindgen::closure::Closure::once(move || {
-                                                                    resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
-                                                                });
-                                                                let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                                                    closure.as_ref().unchecked_ref(),
-                                                                    1000,
-                                                                );
-                                                                closure.forget();
-                                                            }
-                                                        });
-                                                        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    let error_msg = format_api_error(&e);
-                                                    let download_type_name = match download_type_clone {
-                                                        DownloadType::Torrent => "torrent",
-                                                        DownloadType::WebDownload => "web download",
-                                                        DownloadType::Usenet => "usenet download",
-                                                    };
-                                                    notifications_local.error(format!("Failed to delete {}: {}", download_type_name, error_msg));
-                                                    
-                                                    action_errors_local.update(|error_map| {
-                                                        error_map.insert(id_clone, format!("Failed to delete: {}", error_msg));
-                                                    });
-                                                    log!("Failed to delete download: {:?}", e);
-                                                    
-                                                    action_loading_local.update(|loading_map| {
-                                                        loading_map.remove(&id_clone);
-                                                    });
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        let notifications = notifications.clone();
+                        let started = deleting.try_update(|pending| pending.insert(key)).unwrap_or(false);
+                        if !started {
+                            return;
                         }
-                    );
+                        spawn_local(async move {
+                            let result = match account_api_key() {
+                                Some(api_key) => delete_download(&TorboxClient::new(api_key), key).await
+                                    .map_err(|error| format_api_error(&error)),
+                                None => Err("Sign in again to delete downloads.".to_owned()),
+                            };
+                            deleting.try_update(|pending| pending.remove(&key));
+                            match result {
+                                Ok(()) => {
+                                    downloads.try_update(|items| items.retain(|item| item.key() != key));
+                                    notifications.success("Download deleted".to_owned());
+                                }
+                                Err(error) => notifications.error(format!("Could not delete download: {error}")),
+                            }
+                        });
                     }
                 },
                 ConfirmationVariant::Danger,
-                Some("Delete".to_string()),
-                Some("Cancel".to_string()),
+                Some("Delete".to_owned()),
+                Some("Cancel".to_owned()),
             );
         }
     };
@@ -2388,7 +1924,7 @@ pub fn DownloadsTable(
                 spawn_local(async move {
                     if let Some(window) = web_sys::window() {
                         if let Ok(Some(storage)) = window.local_storage() {
-                            if let Ok(Some(api_key)) = storage.get_item("api_key") {
+                            if let Some(api_key) = account_api_key() {
                                 if !api_key.is_empty() {
                                     let downloads_list = downloads_clone.get();
                                     
@@ -2398,8 +1934,8 @@ pub fn DownloadsTable(
                                     let items: Vec<_> = selected_items.into_iter()
                                     .filter_map(|item_id| {
                                         downloads_list.iter()
-                                            .find(|d| d.id == item_id)
-                                            .map(|d| (item_id, d.download_type.clone()))
+                                            .find(|d| d.key() == item_id && !d.queued)
+                                            .map(|d| (d.id, d.download_type))
                                     })
                                     .collect();
                                 
@@ -2523,7 +2059,7 @@ pub fn DownloadsTable(
                 spawn_local(async move {
                     if let Some(window) = web_sys::window() {
                         if let Ok(Some(storage)) = window.local_storage() {
-                            if let Ok(Some(api_key)) = storage.get_item("api_key") {
+                            if let Some(api_key) = account_api_key() {
                                 if !api_key.is_empty() {
                                     let origin = match window.location().origin() {
                                         Ok(orig) => orig,
@@ -2580,7 +2116,7 @@ pub fn DownloadsTable(
                                     } else {
                                         let downloads_list = downloads_ref.get();
                                         downloads_list.iter()
-                                            .find(|d| d.id == id)
+                                            .find(|d| d.id == id && d.download_type == download_type && !d.queued)
                                             .and_then(|d| {
                                                 match download_type {
                                                     DownloadType::Torrent => d.magnet.clone(),
@@ -2631,7 +2167,7 @@ pub fn DownloadsTable(
                         let mut links = Vec::new();
                         
                         for item_id in selected_items {
-                            if let Some(download) = downloads_list.iter().find(|d| d.id == item_id) {
+                            if let Some(download) = downloads_list.iter().find(|d| d.key() == item_id && !d.queued) {
                                 let link = match download.download_type {
                                     DownloadType::Torrent => download.magnet.clone(),
                                     DownloadType::WebDownload => download.source_url.clone(),
@@ -2705,11 +2241,15 @@ pub fn DownloadsTable(
                     {
                         let bulk_delete_loading_local = bulk_delete_loading_for_callback.clone();
                         let notifications_local = notifications_for_callback.clone();
+                        if account_api_key().is_none() {
+                            notifications_local.error("Your sign-in changed. Reload the dashboard to manage downloads.".to_owned());
+                            return;
+                        }
                         bulk_delete_loading_local.set(true);
                         spawn_local(async move {
                             if let Some(window) = web_sys::window() {
                                 if let Ok(Some(storage)) = window.local_storage() {
-                                    if let Ok(Some(api_key)) = storage.get_item("api_key") {
+                                    if let Some(api_key) = account_api_key() {
                                         if !api_key.is_empty() {
                                             let client = TorboxClient::new(api_key.clone());
                                             let downloads_list = downloads_local.get();
@@ -2717,74 +2257,36 @@ pub fn DownloadsTable(
                                             const CONCURRENT_DELETES: usize = 3;
                                             const DELAY_MS: u64 = 200;
                                             
-                                            let items: Vec<_> = selected_items_clone.into_iter()
-                                    .filter_map(|item_id| {
-                                        downloads_list.iter()
-                                            .find(|d| d.id == item_id)
-                                            .map(|d| (item_id, d.download_type.clone()))
-                                    })
+                                let items: Vec<_> = selected_items_clone.into_iter()
+                                    .filter(|key| downloads_list.iter().any(|item| item.key() == *key))
                                     .collect();
-                                
+
                                 let mut success_count = 0;
                                 let mut error_count = 0;
-                                let mut deleted_items: Vec<(i32, DownloadType)> = Vec::new();
+                                let mut deleted_items: Vec<DownloadKey> = Vec::new();
                                 
                                 for chunk in items.chunks(CONCURRENT_DELETES) {
-                                    let futures: Vec<_> = chunk.iter().map(|(item_id, download_type)| {
-                                        let api_key = api_key.clone();
-                                        let client = client.clone();
-                                        let download_type_clone = download_type.clone();
-                                        
+                                    let futures = chunk.iter().copied().map(|key| {
+                                        let client = &client;
                                         async move {
-                                            let result = match download_type {
-                                                DownloadType::Torrent => {
-                                                    client.control_torrent("delete".to_string(), *item_id, false).await
-                                                }
-                                                DownloadType::WebDownload => {
-                                                    client.control_web_download("delete".to_string(), *item_id, false).await
-                                                }
-                                                DownloadType::Usenet => {
-                                                    client.control_usenet_download("delete".to_string(), *item_id, false).await
-                                                }
-                                            };
-                                            
-                                            match result {
-                                                Ok(_) => {
-                                                    log!("{} deleted successfully: {}", 
-                                                        match download_type {
-                                                            DownloadType::Torrent => "Torrent",
-                                                            DownloadType::WebDownload => "Web download",
-                                                            DownloadType::Usenet => "Usenet",
-                                                        },
-                                                        item_id
-                                                    );
-                                                    Ok((*item_id, download_type_clone))
-                                                }
-                                                Err(e) => {
-                                                    let error_msg = format_api_error(&e);
-                                                    log!("Failed to delete {} {}: {}", 
-                                                        match download_type {
-                                                            DownloadType::Torrent => "torrent",
-                                                            DownloadType::WebDownload => "web download",
-                                                            DownloadType::Usenet => "usenet",
-                                                        },
-                                                        item_id,
-                                                        error_msg
-                                                    );
-                                                    Err((*item_id, download_type_clone))
+                                            match delete_download(client, key).await {
+                                                Ok(()) => Ok(key),
+                                                Err(error) => {
+                                                    log!("Failed to delete {:?}: {}", key, format_api_error(&error));
+                                                    Err(error)
                                                 }
                                             }
                                         }
-                                    }).collect();
-                                    
+                                    });
+
                                     let results = futures::future::join_all(futures).await;
                                     for result in results {
                                         match result {
-                                            Ok((id, dt)) => {
+                                            Ok(key) => {
                                                 success_count += 1;
-                                                deleted_items.push((id, dt));
+                                                deleted_items.push(key);
                                             }
-                                            Err((_id, _dt)) => {
+                                            Err(_) => {
                                                 error_count += 1;
                                             }
                                         }
@@ -2818,19 +2320,18 @@ pub fn DownloadsTable(
                                             if !deleted_items.is_empty() {
                                                 downloads_local.update(|downloads| {
                                                     downloads.retain(|item| {
-                                                        !deleted_items.iter().any(|(id, dt)| {
-                                                            item.id == *id && item.download_type == *dt
-                                                        })
+                                                        !deleted_items.contains(&item.key())
                                                     });
                                                 });
                                             }
                                             
                                             clear_selection_for_callback();
-                                            bulk_delete_loading_local.set(false);
+
                                         }
                                     }
                                 }
                             }
+                            bulk_delete_loading_local.try_set(false);
                         });
                     }
                 },
@@ -2846,9 +2347,10 @@ pub fn DownloadsTable(
         let action_errors_clone = action_errors.clone();
         let fetch_downloads_clone = fetch_downloads.clone();
         let notifications_clone = notifications.clone();
-        move |id: i32, download_type: DownloadType, current_status: String| {
+        move |key: DownloadKey, current_status: String| {
             #[cfg(target_arch = "wasm32")]
             {
+                let DownloadKey { id, download_type, queued } = key;
                 let action_loading_local = action_loading_clone.clone();
                 let action_errors_local = action_errors_clone.clone();
                 let fetch_downloads_local = fetch_downloads_clone.clone();
@@ -2856,35 +2358,34 @@ pub fn DownloadsTable(
                 spawn_local(async move {
                     if let Some(window) = web_sys::window() {
                         if let Ok(Some(storage)) = window.local_storage() {
-                            if let Ok(Some(api_key)) = storage.get_item("api_key") {
+                            if let Some(api_key) = account_api_key() {
                                 if !api_key.is_empty() {
                                     let client = TorboxClient::new(api_key);
                                     
                                     let status_lower = current_status.to_lowercase();
-                                    let operation = if download_type == DownloadType::Torrent {
-                                        if status_lower == "downloading" || status_lower == "active" {
-                                            "stop"
-                                        } else if status_lower == "seeding" || status_lower == "completed" || status_lower == "cached" 
-                                            || status_lower.contains("seeding") || status_lower.contains("uploading") {
-                                            "stop_seeding"
-                                        } else if status_lower == "paused" || status_lower == "stopped" || status_lower.contains("stalled") {
-                                            "resume"
-                                        } else {
-                                            "stop"
-                                        }
+                                    let paused = status_lower.starts_with("stopped") || status_lower == "paused" || status_lower.contains("stalled");
+                                    let operation = if queued {
+                                        "start"
+                                    } else if paused {
+                                        "resume"
+                                    } else if download_type != DownloadType::Torrent {
+                                        "pause"
+                                    } else if matches!(status_lower.as_str(), "completed" | "cached")
+                                        || status_lower.contains("seeding") || status_lower.contains("uploading")
+                                    {
+                                        "stop_seeding"
                                     } else {
-                                        match status_lower.as_str() {
-                                            "downloading" | "active" => "stop",
-                                            "paused" | "stopped" | "stalled" => "resume",
-                                            _ => "stop",
-                                        }
+                                        "stop"
                                     };
-                                    
+
                                     action_loading_local.update(|loading_map| {
                                         loading_map.insert(id, "stop_resume".to_string());
                                     });
                                     
-                                    let result = match download_type {
+                                    let result = if queued {
+                                        client.control_queued_downloads(operation.to_owned(), Some(id), None).await
+                                    } else {
+                                        match download_type {
                                         DownloadType::Torrent => {
                                             client.control_torrent(operation.to_string(), id, false).await
                                         }
@@ -2893,6 +2394,7 @@ pub fn DownloadsTable(
                                         }
                                         DownloadType::Usenet => {
                                             client.control_usenet_download(operation.to_string(), id, false).await
+                                        }
                                         }
                                     };
                                     
@@ -2904,6 +2406,8 @@ pub fn DownloadsTable(
                                         Ok(_) => {
                                             let operation_display = match operation.as_ref() {
                                                 "stop" => "stopped",
+                                                "start" => "started",
+                                                "pause" => "paused",
                                                 "resume" => "resumed",
                                                 "stop_seeding" => "stopped seeding",
                                                 _ => operation.as_ref(),
@@ -2948,7 +2452,7 @@ pub fn DownloadsTable(
                 spawn_local(async move {
                     if let Some(window) = web_sys::window() {
                         if let Ok(Some(storage)) = window.local_storage() {
-                            if let Ok(Some(api_key)) = storage.get_item("api_key") {
+                            if let Some(api_key) = account_api_key() {
                                 if !api_key.is_empty() {
                                     let client = TorboxClient::new(api_key);
                                     
@@ -2966,7 +2470,7 @@ pub fn DownloadsTable(
                                         Some(fid)
                                     } else {
                                         let downloads_list = downloads_ref.get_untracked();
-                                        if let Some(download) = downloads_list.iter().find(|d| d.id == id) {
+                                        if let Some(download) = downloads_list.iter().find(|d| d.id == id && d.download_type == download_type && !d.queued) {
                                             get_largest_video_file(&download.files).map(|f| f.id)
                                         } else {
                                             None
@@ -3035,7 +2539,7 @@ pub fn DownloadsTable(
                                                         spawn_local(async move {
                                                             if let Some(window) = web_sys::window() {
                                                                 if let Ok(Some(storage)) = window.local_storage() {
-                                                                    if let Ok(Some(api_key)) = storage.get_item("api_key") {
+                                                                    if let Some(api_key) = account_api_key() {
                                                                         if !api_key.is_empty() {
                                                                             let client = TorboxClient::new(api_key);
                                                                             let retry_request = crate::api::types::CreateStreamRequest {
@@ -3074,7 +2578,7 @@ pub fn DownloadsTable(
                                                                                                 }
                                                                                             }
                                                                                             
-                                                                                            if let Ok(_) = window.open_with_url_and_target(&player_url, "_blank") {
+                                                                                            if open_player(&window, &player_url) {
                                                                                                 log!("Stream opened with English audio for ID: {}", id_clone);
                                                                                                 notifications_local_clone.success("Stream opened successfully".to_string());
                                                                                             } else {
@@ -3112,7 +2616,7 @@ pub fn DownloadsTable(
                                                                                             }
                                                                                         }
                                                                                         
-                                                                                        if let Ok(_) = window.open_with_url_and_target(&player_url, "_blank") {
+                                                                                        if open_player(&window, &player_url) {
                                                                                             log!("Stream opened with default audio for ID: {}", id_clone);
                                                                                         } else {
                                                                                             log!("Failed to open stream window for ID: {}", id_clone);
@@ -3158,7 +2662,7 @@ pub fn DownloadsTable(
                                                         }
                                                     }
                                                     
-                                                    if let Ok(_) = window.open_with_url_and_target(&player_url, "_blank") {
+                                                    if open_player(&window, &player_url) {
                                                         log!("Stream opened for ID: {}", id);
                                                     } else {
                                                         log!("Failed to open stream window for ID: {}", id);
@@ -3196,7 +2700,7 @@ pub fn DownloadsTable(
                 spawn_local(async move {
                     if let Some(window) = web_sys::window() {
                         if let Ok(Some(storage)) = window.local_storage() {
-                            if let Ok(Some(api_key)) = storage.get_item("api_key") {
+                            if let Some(api_key) = account_api_key() {
                                 if !api_key.is_empty() {
                                     let client = TorboxClient::new(api_key);
                                     
@@ -3235,7 +2739,7 @@ pub fn DownloadsTable(
             spawn_local(async move {
                 if let Some(window) = web_sys::window() {
                     if let Ok(Some(storage)) = window.local_storage() {
-                        if let Ok(Some(api_key)) = storage.get_item("api_key") {
+                        if let Some(api_key) = account_api_key() {
                             if !api_key.is_empty() {
                                 let client = TorboxClient::new(api_key);
                                 
@@ -3309,6 +2813,7 @@ pub fn DownloadsTable(
 
     let is_pause_resume_enabled = move |status: &str| -> bool {
         let status_lower = status.to_lowercase();
+        if status_lower == "queued" { return true; }
         status_lower == "downloading" || status_lower == "active" || status_lower.contains("seeding") 
             || status_lower == "paused" || status_lower == "stopped" || status_lower.contains("stalled")
     };
@@ -3344,12 +2849,7 @@ pub fn DownloadsTable(
         status_lower == "completed" || status_lower == "cached" || (status_lower.contains("seeding") && !status_lower.contains("stopped"))
     };
 
-    let is_delete_enabled = move |_status: &str| -> bool {
-        true
-    };
-
-    let get_download_counts = move || {
-        let all_downloads = downloads.get();
+    let download_counts = Memo::new(move |_| status_cache.with(|cache| downloads.with(|all_downloads| {
         let mut counts = std::collections::HashMap::new();
         
         counts.insert("total", all_downloads.len());
@@ -3365,7 +2865,7 @@ pub fn DownloadsTable(
         counts.insert("stalled", 0);
         counts.insert("inactive", 0);
         
-        for download in &all_downloads {
+        for download in all_downloads {
             match download.download_type {
                 DownloadType::Torrent => {
                     *counts.get_mut("torrents").unwrap() += 1;
@@ -3378,8 +2878,8 @@ pub fn DownloadsTable(
                 }
             }
             
-            let normalized = normalize_status(&download.status);
-            match normalized.as_str() {
+            let normalized = cache.get(&download.key()).map(|(name, _)| name.as_str());
+            match normalized.unwrap_or_default() {
                 "Completed" | "Cached" => {
                     *counts.get_mut("cached").unwrap() += 1;
                 }
@@ -3405,7 +2905,8 @@ pub fn DownloadsTable(
         }
         
         counts
-    };
+    })));
+    let get_download_counts = move || download_counts.get();
 
     view! {
         <div class="w-full">
@@ -3704,14 +3205,14 @@ pub fn DownloadsTable(
                             
                             {
                                 let has_files = move || {
-                                    downloads.get().iter().any(|d| !d.files.is_empty())
+                                    downloads.with(|items| items.iter().any(|item| !item.files.is_empty()))
                                 };
                                 let all_files_expanded = move || {
                                     let current_downloads = downloads.get();
                                     let expanded = expanded_file_rows.get();
-                                    let downloads_with_files: Vec<i32> = current_downloads.iter()
+                                    let downloads_with_files: Vec<DownloadKey> = current_downloads.iter()
                                         .filter(|d| !d.files.is_empty())
-                                        .map(|d| d.id)
+                                        .map(DownloadItem::key)
                                         .collect();
                                     downloads_with_files.iter().all(|id| expanded.contains(id))
                                 };
@@ -3740,7 +3241,7 @@ pub fn DownloadsTable(
                 </div>
             </div>
 
-            <Show when=move || loading.get()>
+            <Show when=move || loading.get() && downloads.with(Vec::is_empty)>
                 <LoadingSpinner 
                     size=SpinnerSize::Medium 
                     variant=SpinnerVariant::Accent 
@@ -3758,7 +3259,7 @@ pub fn DownloadsTable(
             </Show>
 
 
-            <Show when=move || show_bulk_actions.get()>
+            <Show when=move || show_bulk_actions()>
                 {let handle_bulk_download_clone = handle_bulk_download.clone();
                 let handle_bulk_delete_clone = handle_bulk_delete.clone();
                 let handle_bulk_copy_links_clone = handle_bulk_copy_links.clone();
@@ -3854,7 +3355,7 @@ pub fn DownloadsTable(
                 }}
             </Show>
 
-            <Show when=move || !loading.get() && error.get().is_none()>
+            <Show when=move || error.get().is_none() && (!loading.get() || !downloads.with(Vec::is_empty))>
                 {let handle_download_clone = handle_download.clone();
                 let handle_stream_clone = handle_stream.clone();
                 let handle_reannounce_clone = handle_reannounce.clone();
@@ -3877,7 +3378,7 @@ pub fn DownloadsTable(
                                             checked=move || is_all_selected()
                                             class:opacity-50=move || is_partially_selected()
                                             on:change=move |_| toggle_select_all()
-                                            aria-label="Select all downloads"
+                                            aria-label="Select downloads on this page"
                                         />
                                     </th>
                                     <th class="px-4 py-4 text-center text-sm font-bold uppercase tracking-wide border-r" style="width: 350px; max-width: 350px; color: var(--text-primary); border-color: var(--border-secondary);">
@@ -3951,13 +3452,20 @@ pub fn DownloadsTable(
                                             class="flex items-center justify-center gap-2 hover:opacity-80 transition-opacity cursor-pointer w-full font-bold"
                                             style="color: var(--text-primary);"
                                             on:click=move |_| {
-                                                let current_sort = sort_by.get();
-                                                if current_sort == "status" {
-                                                    sort_order.set(if sort_order.get() == "asc" { "desc".to_string() } else { "asc".to_string() });
-                                                } else {
+                                                #[cfg(target_arch = "wasm32")]
+                                                let generation = render_limit.get_untracked().0.wrapping_add(1);
+                                                let descending = sort_by.get_untracked() == "status"
+                                                    && sort_order.get_untracked() == "asc";
+                                                batch(|| {
+                                                    // Sorting can replace every row. Mount the first visible rows before yielding.
+                                                    #[cfg(target_arch = "wasm32")]
+                                                    render_limit.set((generation, DOWNLOADS_FRAME_SIZE));
+                                                    page_index.set(0);
                                                     sort_by.set("status".to_string());
-                                                    sort_order.set("asc".to_string());
-                                                }
+                                                    sort_order.set(if descending { "desc" } else { "asc" }.to_string());
+                                                });
+                                                #[cfg(target_arch = "wasm32")]
+                                                mount_next_download_rows(render_limit, generation);
                                             }
                                         >
                                             <span class="font-bold">"Status"</span>
@@ -4017,9 +3525,16 @@ pub fn DownloadsTable(
                                     </th>
                                 </tr>
                             </thead>
-                            <tbody class="divide-y divide-slate-700/30">
-                                <For each=move || filtered_downloads.get() key=|download| download.id let:download>
+                            <tbody class="divide-y divide-slate-700/30"
+                                aria-busy=move || (visible_downloads.with(Vec::len) > render_limit.get().1).to_string()
+                            >
+                                <For each=move || {
+                                    let limit = render_limit.get().1;
+                                    rendered_downloads.with(|rows| rows.iter().take(limit).cloned().collect::<Vec<_>>())
+                                } key=RenderedDownload::key let:row>
                                     {
+                                        let download = row.item.as_ref().clone();
+                                        let row_key = download.key();
                                         let handle_download_for_row = handle_download_clone.clone();
                                         let handle_stream_for_row = handle_stream_clone.clone();
                                         let handle_reannounce_for_row = handle_reannounce_clone.clone();
@@ -4027,7 +3542,7 @@ pub fn DownloadsTable(
                                         let handle_delete_for_row = handle_delete_clone.clone();
                                         let handle_cloud_upload_for_row = handle_cloud_upload_clone.clone();
                                         let handle_copy_link_for_row = handle_copy_link_clone.clone();
-                                        let is_expanded = move || expanded_rows.get().contains(&download.id);
+                                        let is_expanded = move || expanded_rows.get().contains(&row_key);
                                         let download_clone = download.clone();
                                         let pause_resume_clone = download.clone();
                                         let delete_clone = download.clone();
@@ -4038,20 +3553,20 @@ pub fn DownloadsTable(
                                         let cloud_upload_clone = download.clone();
                                         let files_for_check = download.files.clone();
                                         let files_empty_check = !files_for_check.is_empty();
-                                        let download_id_for_files = download.id;
+                                        let download_id_for_files = row_key;
                                         let files_for_display = files_for_check.clone();
                                         let download_for_files_display = download.clone();
                                         
                                         
                                         view! {
                                             <>
-                                                <tr class={move || format!("hover:bg-slate-700/30 transition-colors {}", if selection_state.get().is_item_selected(download.id) { "bg-slate-700/20" } else { "" })}>
+                                                <tr class={move || format!("hover:bg-slate-700/30 transition-colors {}", if selection_state.get().is_item_selected(row_key) { "bg-slate-700/20" } else { "" })}>
                                                     <td class="px-4 py-4 text-center" style="width: 50px;">
                                                         <input
                                                             type="checkbox"
                                                             class="table-checkbox"
-                                                            checked=move || selection_state.with(|s| s.is_item_selected(download.id))
-                                                            on:change=move |_| toggle_item_selection(download.id)
+                                                            checked=move || selection_state.with(|s| s.is_item_selected(row_key))
+                                                            on:change=move |_| toggle_item_selection(row_key)
                                                             aria-label="Select download"
                                                         />
                                                     </td>
@@ -4060,15 +3575,15 @@ pub fn DownloadsTable(
                                                             <Show when=move || files_empty_check>
                                                                 <button
                                                                     class="icon-btn flex-shrink-0"
-                                                                    on:click=move |_| toggle_file_expansion(download.id)
+                                                                    on:click=move |_| toggle_file_expansion(row_key)
                                                                     title="Show/Hide Files"
                                                                 >
-                                                                    <Show when=move || expanded_file_rows.get().contains(&download.id)>
+                                                                    <Show when=move || expanded_file_rows.get().contains(&row_key)>
                                                                         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                                                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path>
                                                                         </svg>
                                                                     </Show>
-                                                                    <Show when=move || !expanded_file_rows.get().contains(&download.id)>
+                                                                    <Show when=move || !expanded_file_rows.get().contains(&row_key)>
                                                                         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                                                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path>
                                                                         </svg>
@@ -4111,13 +3626,10 @@ pub fn DownloadsTable(
                                                     <td class="px-6 py-4" style="width: 120px;">
                                                         {
                                                             // Use cached normalized status instead of recalculating
-                                                            let status_cache_val = status_cache.get();
-                                                            let normalized_status = status_cache_val.get(&download.id)
-                                                                .map(|(n, _)| n.clone())
-                                                                .unwrap_or_else(|| normalize_status(&download.status));
-                                                            let status_style = status_cache_val.get(&download.id)
-                                                                .map(|(n, _)| get_status_badge_style(n))
-                                                                .unwrap_or_else(|| get_status_badge_style(&download.status));
+                                                            let normalized_status = status_cache.with(|cache| cache.get(&row_key)
+                                                                .map(|(name, _)| name.clone())
+                                                                .unwrap_or_else(|| normalize_status(&download.status)));
+                                                            let status_style = get_status_badge_style(&normalized_status);
                                                             
                                                             view! {
                                                                 <span 
@@ -4326,8 +3838,8 @@ pub fn DownloadsTable(
                                                                         class={move || format!("icon-btn {}", if is_pause_resume_enabled(&status_class) { "" } else { "is-disabled" })}
                                                                         style={move || if is_pause_resume_enabled(&status_style) { "background-color: transparent;" } else { "background-color: transparent; opacity: 0.5;" }}
                                                                         disabled=move || !is_pause_resume_enabled(&status_disabled) || action_loading_clone.get().get(&download_id) == Some(&"stop_resume".to_string())
-                                                                        on:click=move |_| if is_pause_resume_enabled(&status_click) && action_loading_clone.get().get(&download_id) != Some(&"stop_resume".to_string()) { handle_stop_resume_for_row(pause_resume_clone.id, pause_resume_clone.download_type.clone(), pause_resume_clone.status.clone()) }
-                                                                        title={move || if is_pause_resume_enabled(&status_title) { 
+                                                                        on:click=move |_| if is_pause_resume_enabled(&status_click) && action_loading_clone.get().get(&download_id) != Some(&"stop_resume".to_string()) { handle_stop_resume_for_row(row_key, pause_resume_clone.status.clone()) }
+                                                                        title={move || if row_key.queued { "Start queued download".to_owned() } else if is_pause_resume_enabled(&status_title) {
                                                                             match status_title.to_lowercase().as_str() {
                                                                                 "downloading" | "active" | "seeding" => "Stop".to_string(),
                                                                                 "paused" | "stopped" | "stalled" => "Resume".to_string(),
@@ -4353,200 +3865,29 @@ pub fn DownloadsTable(
                                                             }
                                                             
                                                             {
-                                                                let status_class = download.status.clone();
-                                                                let status_style = download.status.clone();
-                                                                let status_disabled = download.status.clone();
-                                                                let status_click = download.status.clone();
-                                                                let status_title = download.status.clone();
-                                                                let status_svg_for_style = download.status.clone();
-                                                                let download_id = delete_clone.id;
-                                                                let action_loading_clone = action_loading.clone();
-                                                                let delete_id_val = delete_clone.id;
-                                                                let delete_type_val = delete_clone.download_type.clone();
-                                                                let status_click_val = status_click.clone();
-                                                                let download_name_val = delete_clone.name.clone();
-                                                                let action_loading_for_delete = action_loading.clone();
-                                                                let action_errors_for_delete = action_errors.clone();
-                                                                let downloads_for_delete = downloads.clone();
-                                                                let notifications_clone_for_delete = notifications_clone_for_row.clone();
-                                                                let confirmation_state_for_delete = confirmation_state_clone_for_row.clone();
+                                                                let delete_key = delete_clone.key();
                                                                 view! {
-                                                                        <button
-                                                                            class={move || format!("icon-btn {}", if is_delete_enabled(&status_class) { "" } else { "is-disabled" })}
-                                                                            style={move || if is_delete_enabled(&status_style) { "background-color: transparent;" } else { "background-color: transparent; opacity: 0.5;" }}
-                                                                            disabled=move || !is_delete_enabled(&status_disabled) || action_loading_clone.get().get(&download_id) == Some(&"delete".to_string())
-                                                                            on:click=move |_| {
-                                                                                if is_delete_enabled(&status_click_val) && action_loading_for_delete.get().get(&delete_id_val) != Some(&"delete".to_string()) {
-                                                                                    let download_type_name = match delete_type_val {
-                                                                                        DownloadType::Torrent => "torrent",
-                                                                                        DownloadType::WebDownload => "web download",
-                                                                                        DownloadType::Usenet => "usenet download",
-                                                                                    };
-                                                                                    let title = format!("Delete {}", download_type_name);
-                                                                                    let message = format!("Are you sure you want to delete \"{}\"? This action cannot be undone.", download_name_val);
-                                                                                    let notifications_for_callback = notifications_clone_for_delete.clone();
-                                                                                    show_confirmation(
-                                                                                        confirmation_state_for_delete,
-                                                                                        title,
-                                                                                        message,
-                                                                                        move || {
-                                                                                            let id = delete_id_val;
-                                                                                            let download_type = delete_type_val.clone();
-                                                                                            let action_loading_local = action_loading_for_delete.clone();
-                                                                                            let action_errors_local = action_errors_for_delete.clone();
-                                                                                            let downloads_local = downloads_for_delete.clone();
-                                                                                            let notifications_local = notifications_for_callback.clone();
-                                                                                            #[cfg(target_arch = "wasm32")]
-                                                                                            {
-                                                                                                spawn_local(async move {
-                                                                                                    if let Some(window) = web_sys::window() {
-                                                                                                        if let Ok(Some(storage)) = window.local_storage() {
-                                                                                                            if let Ok(Some(api_key)) = storage.get_item("api_key") {
-                                                                                                                if !api_key.is_empty() {
-                                                                                                                    let client = TorboxClient::new(api_key.clone());
-                                                                                                                    
-                                                                                                                    action_loading_local.update(|loading_map| {
-                                                                                                                        loading_map.insert(id, "delete".to_string());
-                                                                                                                    });
-                                                                                                                    
-                                                                                                                    let result = match download_type {
-                                                                                                                        DownloadType::Torrent => {
-                                                                                                                            client.control_torrent("delete".to_string(), id, false).await
-                                                                                                                        }
-                                                                                                                        DownloadType::WebDownload => {
-                                                                                                                            client.control_web_download("delete".to_string(), id, false).await
-                                                                                                                        }
-                                                                                                                        DownloadType::Usenet => {
-                                                                                                                            client.control_usenet_download("delete".to_string(), id, false).await
-                                                                                                                        }
-                                                                                                                    };
-                                                                                                                    
-                                                                                                                    match result {
-                                                                                                                        Ok(_) => {
-                                                                                                                            log!("Delete request successful for ID: {}, polling until removed", id);
-                                                                                                                            
-                                                                                                                            let mut poll_count = 0;
-                                                                                                                            const MAX_POLLS: i32 = 30;
-                                                                                                                            
-                                                                                                                            loop {
-                                                                                                                                let still_exists = match download_type {
-                                                                                                                                    DownloadType::Torrent => {
-                                                                                                                                        client.get_torrent_list(Some(id), Some(false), None, None).await
-                                                                                                                                            .ok()
-                                                                                                                                            .and_then(|r| r.data)
-                                                                                                                                            .map(|list| !list.is_empty())
-                                                                                                                                            .unwrap_or(false)
-                                                                                                                                    }
-                                                                                                                                    DownloadType::WebDownload => {
-                                                                                                                                        client.get_web_download_list(Some(id), Some(false), None, None).await
-                                                                                                                                            .ok()
-                                                                                                                                            .and_then(|r| r.data)
-                                                                                                                                            .map(|list| !list.is_empty())
-                                                                                                                                            .unwrap_or(false)
-                                                                                                                                    }
-                                                                                                                                    DownloadType::Usenet => {
-                                                                                                                                        client.get_usenet_download_list(Some(id), Some(false), None, None).await
-                                                                                                                                            .ok()
-                                                                                                                                            .and_then(|r| r.data)
-                                                                                                                                            .map(|list| !list.is_empty())
-                                                                                                                                            .unwrap_or(false)
-                                                                                                                                    }
-                                                                                                                                };
-                                                                                                                                
-                                                                                                                                if !still_exists {
-                                                                                                                                    downloads_local.update(|downloads| {
-                                                                                                                                        downloads.retain(|item| !(item.id == id && item.download_type == download_type));
-                                                                                                                                    });
-                                                                                                                                    
-                                        action_loading_local.update(|loading_map| {
-                                            loading_map.remove(&id);
-                                        });
-                                                                                                                                    
-                                                                                                                                    let download_type_name = match download_type {
-                                                                                                                                        DownloadType::Torrent => "torrent",
-                                                                                                                                        DownloadType::WebDownload => "web download",
-                                                                                                                                        DownloadType::Usenet => "usenet download",
-                                                                                                                                    };
-                                                                                                                                    notifications_local.success(format!("{} deleted successfully", download_type_name));
-                                                                                                                                    log!("Item {} removed from table", id);
-                                                                                                                                    break;
-                                                                                                                                }
-                                                                                                                                
-                                                                                                                                poll_count += 1;
-                                                                                                                                if poll_count >= MAX_POLLS {
-                                                                                                                                    log!("Max polls reached for delete, removing loading state");
-                                        action_loading_local.update(|loading_map| {
-                                            loading_map.remove(&id);
-                                        });
-                                                                                                                                    break;
-                                                                                                                                }
-                                                                                                                                
-                                                                                                                                let promise = web_sys::js_sys::Promise::new(&mut |resolve, _| {
-                                                                                                                                    if let Some(window) = web_sys::window() {
-                                                                                                                                        let closure = wasm_bindgen::closure::Closure::once(move || {
-                                                                                                                                            resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
-                                                                                                                                        });
-                                                                                                                                            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                                                                                                                                closure.as_ref().unchecked_ref(),
-                                                                                                                                                1000,
-                                                                                                                                            );
-                                                                                                                                            closure.forget();
-                                                                                                                                        }
-                                                                                                                                    });
-                                                                                                                                let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
-                                                                                                                            }
-                                                                                                                        }
-                                                                                                                        Err(e) => {
-                                                                                                                            let error_msg = format_api_error(&e);
-                                                                                                                            let download_type_name = match download_type {
-                                                                                                                                DownloadType::Torrent => "torrent",
-                                                                                                                                DownloadType::WebDownload => "web download",
-                                                                                                                                DownloadType::Usenet => "usenet download",
-                                                                                                                            };
-                                                                                                                            notifications_local.error(format!("Failed to delete {}: {}", download_type_name, error_msg));
-                                                                                                                            
-                                                                                                                            action_errors_local.update(|error_map| {
-                                                                                                                                error_map.insert(id, format!("Failed to delete: {}", error_msg));
-                                                                                                                            });
-                                                                                                                            log!("Failed to delete download: {:?}", e);
-                                                                                                                            
-                                                                                                                            action_loading_local.update(|loading_map| {
-                                                                                                                                loading_map.remove(&id);
-                                                                                                                            });
-                                                                                                                        }
-                                                                                                                    }
-                                                                                                                }
-                                                                                                            }
-                                                                                                        }
-                                                                                                    }
-                                                                                                });
-                                                                                            }
-                                                                                        },
-                                                                                        ConfirmationVariant::Danger,
-                                                                                        Some("Delete".to_string()),
-                                                                                        Some("Cancel".to_string()),
-                                                                                    );
-                                                                                }
-                                                                            }
-                                                                        title={move || if is_delete_enabled(&status_title) { "Delete".to_string() } else { "Delete not available".to_string() }}
+                                                                    <button
+                                                                        type="button"
+                                                                        class="icon-btn"
+                                                                        aria-label="Delete download"
+                                                                        title="Delete download"
+                                                                        disabled=move || deleting.with(|pending| pending.contains(&delete_key))
+                                                                        on:click=move |_| handle_delete_for_row(delete_clone.clone())
                                                                     >
-                                                                        <Show when=move || action_loading_clone.get().get(&download_id) == Some(&"delete".to_string())>
+                                                                        <Show when=move || deleting.with(|pending| pending.contains(&delete_key))
+                                                                            fallback=|| view! {
+                                                                                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" style="color: var(--accent-danger);">
+                                                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m4-3h6m-9 3h12m-7 4v6m4-6v6"/>
+                                                                                </svg>
+                                                                            }
+                                                                        >
                                                                             <LoadingSpinner size=SpinnerSize::Small variant=SpinnerVariant::Danger/>
-                                                                        </Show>
-                                                                        <Show when=move || action_loading_clone.get().get(&download_id) != Some(&"delete".to_string())>
-                                                                            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" style={
-                                                                                let status_str = status_svg_for_style.clone();
-                                                                                move || {
-                                                                                    if is_delete_enabled(&status_str) { "color: var(--accent-danger);" } else { "color: var(--text-muted);" }
-                                                                                }
-                                                                            }>
-                                                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path>
-                                                                            </svg>
                                                                         </Show>
                                                                     </button>
                                                                 }
                                                             }
-                                                            
+
                                                             {
                                                                 let reannounce_status = download.status.clone();
                                                                 let reannounce_type = download.download_type;
@@ -4619,13 +3960,13 @@ pub fn DownloadsTable(
                                                                     class="icon-btn"
                                                                     style="background-color: transparent;"
                                                                     title="More options"
-                                                                    on:click=move |_| toggle_dropdown(download.id)
+                                                                    on:click=move |_| toggle_dropdown(row_key)
                                                                 >
                                                                     <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" style="color: var(--text-secondary);">
                                                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 5v.01M12 12v.01M12 19v.01M12 6a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2z"></path>
                                                                     </svg>
                                                                 </button>
-                                                                <Show when=move || open_dropdown.get() == Some(download.id)>
+                                                                <Show when=move || open_dropdown.get() == Some(row_key)>
                                                                     <div class="absolute z-50 mt-2 w-48 rounded-md shadow-lg ring-1 ring-black ring-opacity-5 focus:outline-none" style="background: var(--bg-tertiary); border: 1px solid var(--border-secondary); left: 0; transform: translateX(-100%);" on:click=|ev| ev.stop_propagation()>
                                                                     <div class="py-1">
                                                                         <button
@@ -4702,7 +4043,7 @@ pub fn DownloadsTable(
                                                                                             {
                                                                                                 if let Some(window) = web_sys::window() {
                                                                                                     if let Ok(Some(storage)) = window.local_storage() {
-                                                                                                        if let Ok(Some(api_key)) = storage.get_item("api_key") {
+                                                                                                        if let Some(api_key) = account_api_key() {
                                                                                                             if !api_key.is_empty() {
                                                                                                                 let client = TorboxClient::new(api_key);
                                                                                                                 match client.export_torrent_data(download_id_export, "magnet".to_string()).await {
@@ -4942,8 +4283,8 @@ pub fn DownloadsTable(
                                 </For>
                                 <Show when=move || {
                                     !loading.get()
-                                        && filtered_downloads.get().is_empty()
-                                        && !downloads.get().is_empty()
+                                        && filtered_downloads.with(Vec::is_empty)
+                                        && !downloads.with(Vec::is_empty)
                                 }>
                                     <tr>
                                         <td colspan="8" class="px-6 py-16 text-center">
@@ -4966,7 +4307,7 @@ pub fn DownloadsTable(
                                 </Show>
                                 <Show when=move || {
                                     !loading.get()
-                                        && downloads.get().is_empty()
+                                        && downloads.with(Vec::is_empty)
                                         && error.get().is_none()
                                 }>
                                     <tr>
@@ -4980,9 +4321,111 @@ pub fn DownloadsTable(
                             </tbody>
                         </table>
                     </div>
+                    <Show when=move || page_range.with(|(_, _, total)| *total > DOWNLOADS_PAGE_SIZE)>
+                        <nav aria-label="Download pages" class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                            <span role="status" style="color: var(--text-secondary);">
+                                {move || page_range.with(|(start, end, total)| format!("{}–{} of {} downloads", start + 1, end, total))}
+                            </span>
+                            <div class="flex gap-2">
+                                <button type="button" class="toolbar-btn"
+                                    disabled=move || page_range.with(|(start, _, _)| *start == 0)
+                                    on:click=move |_| page_index.set((page_range.get_untracked().0 / DOWNLOADS_PAGE_SIZE).saturating_sub(1))
+                                >"Previous page"</button>
+                                <button type="button" class="toolbar-btn"
+                                    disabled=move || page_range.with(|(_, end, total)| end == total)
+                                    on:click=move |_| page_index.set(page_range.get_untracked().0 / DOWNLOADS_PAGE_SIZE + 1)
+                                >"Next page"</button>
+                            </div>
+                        </nav>
+                    </Show>
                 </div>
                 }}
             </Show>
         </div>
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn torrent(id: i32, name: &str) -> DownloadItem {
+        let torrent = serde_json::from_value::<Torrent>(serde_json::json!({
+            "id": id, "auth_id": "fixture", "server": 0, "hash": "", "name": name,
+            "size": 0, "active": false, "created_at": "", "updated_at": "",
+            "download_state": "stopped", "seeds": 0, "peers": 0, "ratio": 0,
+            "progress": 0, "download_speed": 0, "upload_speed": 0, "eta": 0,
+            "torrent_file": false, "download_present": false, "availability": 0,
+            "download_finished": false, "total_uploaded": 0, "total_downloaded": 0,
+            "cached": false, "owner": "", "seed_torrent": false, "allow_zipped": false,
+            "long_term_seeding": false, "private": false,
+        })).unwrap();
+        torrent.into()
+    }
+
+    #[test]
+    fn selecting_one_of_three_colliding_download_ids_keeps_its_identity() {
+        let torrent = torrent(41, "Torrent");
+        let mut usenet = torrent.clone();
+        usenet.download_type = DownloadType::Usenet;
+        let mut queued = torrent.clone();
+        queued.queued = true;
+
+        let mut selection = SelectionState::default();
+        selection.toggle_item(usenet.key());
+        assert!(!selection.is_item_selected(torrent.key()));
+        assert!(!selection.is_item_selected(queued.key()));
+        let encoded = serde_json::to_string(&selection).unwrap();
+        let restored: SelectionState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored.selected_items, HashSet::from([usenet.key()]));
+
+        selection.toggle_all_items(&[torrent.clone(), queued]);
+        assert_eq!(selection.selected_items.len(), 3);
+        selection.toggle_all_items(&[torrent]);
+        assert!(selection.is_item_selected(usenet.key()));
+    }
+
+    #[test]
+    fn refreshing_file_metadata_with_the_same_file_count_replaces_the_rendered_row() {
+        let mut changed = torrent(41, "Changed");
+        let unchanged = torrent(42, "Unchanged");
+        changed.files.push(serde_json::from_value(serde_json::json!({
+            "id": 3, "name": "old.mkv", "size": 42
+        })).unwrap());
+        let next_revision = AtomicUsize::new(0);
+        let mut downloads = vec![changed.clone(), unchanged.clone()];
+        let before = reconcile_rendered_downloads(&[], &downloads, &next_revision);
+
+        changed.files[0].id = 5;
+        changed.files[0].name = "new.mkv".to_owned();
+        assert!(replace_source(
+            &mut downloads,
+            DownloadType::Torrent,
+            false,
+            vec![changed, unchanged],
+        ));
+        let after = reconcile_rendered_downloads(&before, &downloads, &next_revision);
+
+        assert_eq!(after[0].item.key(), before[0].item.key());
+        assert_eq!(after[0].item.files.len(), before[0].item.files.len());
+        assert_eq!(after[0].item.files[0].id, 5);
+        assert_ne!(after[0].key(), before[0].key());
+        assert_eq!(after[1].key(), before[1].key());
+        assert!(Arc::ptr_eq(&after[1].item, &before[1].item));
+    }
+
+    #[test]
+    fn updating_a_source_deduplicates_it_and_preserves_other_sources() {
+        let old = torrent(1, "Old");
+        let mut usenet = old.clone();
+        usenet.download_type = DownloadType::Usenet;
+        let mut queued = old.clone();
+        queued.queued = true;
+        let new = torrent(2, "New");
+        let mut rows = vec![old, usenet.clone(), queued.clone()];
+        assert!(replace_source(&mut rows, DownloadType::Torrent, false, vec![new.clone(), new.clone()]));
+        assert!(!replace_source(&mut rows, DownloadType::Torrent, false, vec![new.clone()]));
+        assert_eq!(rows, vec![usenet, queued, new]);
     }
 }

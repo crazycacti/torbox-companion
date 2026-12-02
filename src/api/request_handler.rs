@@ -267,7 +267,7 @@ impl RequestHandler {
     pub async fn test_connection(&self) -> Result<bool, ApiError> {
         match self.get_user_info(false).await {
             Ok(_) => Ok(true),
-            Err(ApiError::AuthenticationError) => Ok(false),
+            Err(ApiError::AuthenticationError | ApiError::HttpError { status_code: 401, .. }) => Ok(false),
             Err(e) => Err(e),
         }
     }

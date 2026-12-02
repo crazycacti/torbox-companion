@@ -13,7 +13,7 @@ pub struct AutomationRule {
     pub updated_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TriggerConfig {
     Cron { expression: String },
     Interval { minutes: u32 },
@@ -56,6 +56,14 @@ pub enum ConditionType {
     HasMagnet,
 }
 
+impl ConditionType {
+    pub fn supports_usenet(&self) -> bool {
+        matches!(self, Self::Age | Self::Inactive | Self::DownloadFinished | Self::Cached |
+            Self::DownloadPresent | Self::DownloadSpeed | Self::FileSize | Self::Progress |
+            Self::ETA | Self::ExpiresAt)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Operator {
     GreaterThan,
@@ -80,6 +88,7 @@ pub enum ActionType {
     Restart,
     Reannounce,
     ForceStart,
+    DeleteUsenet,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

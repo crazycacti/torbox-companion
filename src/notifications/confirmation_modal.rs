@@ -64,6 +64,25 @@ pub fn ConfirmationModal() -> impl IntoView {
             RwSignal::new(ConfirmationModalState::default())
         });
 
+    let dialog = NodeRef::<leptos::html::Dialog>::new();
+    #[cfg(target_arch = "wasm32")]
+    Effect::new(move |_| {
+        let is_open = state.with(|state| state.is_open);
+        if let Some(dialog) = dialog.get() {
+            if is_open && !dialog.open() {
+                if let Err(error) = dialog.show_modal() {
+                    log!("Could not open confirmation dialog: {:?}", error);
+                    state.update(|state| {
+                        state.is_open = false;
+                        state.on_confirm = None;
+                    });
+                }
+            } else if !is_open && dialog.open() {
+                dialog.close();
+            }
+        }
+    });
+
     let close_modal = move |_| {
         state.update(|s| {
             s.is_open = false;
@@ -72,36 +91,40 @@ pub fn ConfirmationModal() -> impl IntoView {
     };
 
     let handle_confirm = move |_| {
-        let current_state = state.get_untracked();
-        if let Some(callback) = current_state.on_confirm {
+        let callback = state.try_update(|state| {
+            state.is_open = false;
+            state.on_confirm.take()
+        }).flatten();
+        if let Some(callback) = callback {
             callback();
         }
-        state.update(|s| {
-            s.is_open = false;
-            s.on_confirm = None;
-        });
     };
 
     view! {
-        <Show when=move || state.get().is_open>
-            <div
-                style="position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; width: 100vw !important; height: 100vh !important; background-color: rgba(0, 0, 0, 0.75) !important; backdrop-filter: blur(4px) !important; z-index: 2147483647 !important; display: flex !important; align-items: center !important; justify-content: center !important; padding: 1rem; overflow-y: auto;"
-                on:click=close_modal
-            >
-                <div
-                    class="rounded-xl border max-w-md w-full shadow-2xl modal-content"
-                    style="background-color: var(--bg-card) !important; border-color: var(--border-secondary) !important; z-index: 2147483647 !important; position: relative !important;"
-                    on:click=|ev| ev.stop_propagation()
-                >
+        <dialog
+            node_ref=dialog
+            class="confirmation-dialog rounded-xl border shadow-2xl"
+            aria-labelledby="confirmation-title"
+            aria-describedby="confirmation-message"
+            on:cancel=move |event: leptos::ev::Event| {
+                event.prevent_default();
+                state.update(|state| {
+                    state.is_open = false;
+                    state.on_confirm = None;
+                });
+            }
+        >
                     <div class="p-6">
                         <div class="mb-4">
                             <h3
+                                id="confirmation-title"
                                 class="text-xl font-semibold mb-2"
                                 style="color: var(--text-primary);"
                             >
                                 {move || state.get().title}
                             </h3>
                             <p
+                                id="confirmation-message"
                                 class="text-sm"
                                 style="color: var(--text-secondary); line-height: 1.6;"
                             >
@@ -110,13 +133,16 @@ pub fn ConfirmationModal() -> impl IntoView {
                         </div>
                         <div class="flex gap-3 justify-end">
                             <button
+                                type="button"
                                 class="px-4 py-2 rounded-lg transition-colors font-medium text-sm"
                                 style="background-color: var(--bg-tertiary); color: var(--text-primary); border: 1px solid var(--border-secondary);"
+                                autofocus
                                 on:click=close_modal
                             >
                                 {move || state.get().cancel_text}
                             </button>
                             <button
+                                type="button"
                                 class="px-4 py-2 rounded-lg transition-colors font-medium text-sm text-white"
                                 style=move || format!(
                                     "background-color: {};",
@@ -148,9 +174,7 @@ pub fn ConfirmationModal() -> impl IntoView {
                             </button>
                         </div>
                     </div>
-                </div>
-            </div>
-        </Show>
+        </dialog>
     }
 }
 

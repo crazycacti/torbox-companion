@@ -598,6 +598,7 @@ pub fn SearchComponent() -> impl IntoView {
         use_custom_indexers.set(new_pref);
     };
     
+    let search_generation = RwSignal::new(0u64);
     let search_results = RwSignal::new(Vec::<SearchResultItem>::new());
     let total_results_count = RwSignal::new(0);
     let is_searching = RwSignal::new(false);
@@ -622,9 +623,16 @@ pub fn SearchComponent() -> impl IntoView {
     };
     
     let perform_search = move || {
-        let query = search_query.get();
-        if query.trim().is_empty() {
+        if is_searching.get_untracked() {
+            return;
+        }
+        let query = search_query.get_untracked().trim().to_owned();
+        let generation = search_generation.get_untracked().wrapping_add(1);
+        search_generation.set(generation);
+        if query.is_empty() {
             search_results.set(Vec::new());
+            total_results_count.set(0);
+            search_error.set(None);
             expanded_groups.update(|set| set.clear());
             return;
         }
@@ -853,6 +861,9 @@ pub fn SearchComponent() -> impl IntoView {
                                     }
                                 }
                                 
+                                if search_generation.try_get_untracked() != Some(generation) {
+                                    return;
+                                }
                                 // Get displayed count before moving all_results
                                 let displayed_count = all_results.len() as i32;
                                 results_signal.set(all_results.clone());
@@ -893,7 +904,9 @@ pub fn SearchComponent() -> impl IntoView {
                     }
                 }
             }
-            is_searching_signal.set(false);
+            if search_generation.try_get_untracked() == Some(generation) {
+                is_searching_signal.set(false);
+            }
         });
     };
     
@@ -1186,9 +1199,10 @@ pub fn SearchComponent() -> impl IntoView {
                                     let value = event_target_value(&ev);
                                     search_query.set(value);
                                 }
-                                on:keypress=move |ev| {
+                                on:keydown=move |ev| {
                                     ev.stop_propagation();
-                                    if ev.key_code() == 13 {
+                                    if ev.key() == "Enter" && !ev.is_composing() {
+                                        ev.prevent_default();
                                         perform_search();
                                     }
                                 }
@@ -1206,6 +1220,8 @@ pub fn SearchComponent() -> impl IntoView {
                                     style="color: var(--text-secondary);"
                                     on:click=move |ev| {
                                     ev.stop_propagation();
+                                    search_generation.update(|generation| *generation = generation.wrapping_add(1));
+                                    is_searching.set(false);
                                     search_query.set(String::new());
                                     search_results.set(Vec::new());
                                     total_results_count.set(0);

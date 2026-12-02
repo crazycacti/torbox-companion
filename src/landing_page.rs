@@ -42,6 +42,9 @@ pub fn LandingPage() -> impl IntoView {
     let error_message_clone = error_message.clone();
     let connect_to_api = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
+        if is_connecting_clone.get_untracked() {
+            return;
+        }
         let key = api_key.get().trim().to_string();
         let notifications_for_check = notifications_clone.clone();
         let error_message_for_check = error_message_clone.clone();
@@ -77,17 +80,18 @@ pub fn LandingPage() -> impl IntoView {
                 let handler = RequestHandler::new(key.clone());
                 match handler.test_connection().await {
                     Ok(true) => {
-                        if let Some(window) = web_sys::window() {
-                            if let Ok(Some(storage)) = window.local_storage() {
-                                if let Err(_) = storage.set_item("api_key", &key) {
-                                    notifications_local.warning("Failed to save API key to storage".to_string());
-                                }
-                            }
-                            window.location().set_href("/dashboard");
-                        } else {
+                        let result = web_sys::window().ok_or("Could not open the dashboard.")
+                            .and_then(|window| {
+                                let storage = window.local_storage().ok().flatten()
+                                    .ok_or("Browser storage is unavailable. Enable storage for this site to sign in.")?;
+                                storage.set_item("api_key", &key)
+                                    .map_err(|_| "Could not save your API key in this browser.")?;
+                                window.location().set_href("/dashboard")
+                                    .map_err(|_| "Could not open the dashboard.")
+                            });
+                        if let Err(message) = result {
                             is_connecting_local.set(false);
-                            error_message_local.set("Could not open dashboard".to_string());
-                            notifications_local.error("Failed to access window".to_string());
+                            error_message_local.set(message.to_owned());
                         }
                     }
                     Ok(false) => {

@@ -78,6 +78,8 @@ body {
     color: var(--text-primary);
     line-height: 1.6;
     -webkit-font-smoothing: antialiased;
+    /* Use the app's focus and control styles for touch feedback. */
+    -webkit-tap-highlight-color: transparent;
     -moz-osx-font-smoothing: grayscale;
     overflow-x: hidden;
 }
@@ -566,44 +568,49 @@ button:disabled {
 }
 
 .switch {
+    --switch-track-width: 2.75rem;
+    --switch-thumb-size: 1rem;
+    --switch-inset: .25rem;
     position: relative;
-    display: inline-flex;
-    align-items: center;
-    width: 2.75rem;
-    height: 1.5rem;
-    flex-shrink: 0;
+    display: inline-grid;
+    place-items: center;
+    inline-size: 3rem;
+    block-size: 2.75rem;
+    flex: none;
     cursor: pointer;
 }
 
 .switch input {
     position: absolute;
-    opacity: 0;
-    width: 100%;
-    height: 100%;
-    margin: 0;
-    cursor: pointer;
+    inset: 0;
     z-index: 1;
+    opacity: 0;
+    inline-size: 100%;
+    block-size: 100%;
+    margin: 0;
+    cursor: inherit;
 }
 
 .switch-track {
-    width: 100%;
-    height: 100%;
-    border-radius: 9999px;
-    background: var(--bg-tertiary);
+    position: relative;
+    inline-size: var(--switch-track-width);
+    block-size: 1.5rem;
     border: 1px solid var(--border-primary);
-    transition: background-color 0.15s ease, border-color 0.15s ease;
+    border-radius: 999px;
+    background: var(--bg-tertiary);
+    transition: background-color 150ms ease, border-color 150ms ease;
 }
 
 .switch-thumb {
     position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 1.125rem;
-    height: 1.125rem;
-    border-radius: 9999px;
-    background: var(--text-primary);
-    transition: transform 0.15s ease;
-    pointer-events: none;
+    inset-block: 0;
+    inset-inline-start: var(--switch-inset);
+    inline-size: var(--switch-thumb-size);
+    block-size: var(--switch-thumb-size);
+    margin-block: auto;
+    border-radius: 50%;
+    background: var(--text-secondary);
+    transition: inset-inline-start 150ms ease, background-color 150ms ease;
 }
 
 .switch input:checked + .switch-track {
@@ -611,21 +618,21 @@ button:disabled {
     border-color: var(--accent-primary);
 }
 
-.switch input:checked ~ .switch-thumb {
-    transform: translateX(1.25rem);
+.switch input:checked + .switch-track .switch-thumb {
+    inset-inline-start: calc(100% - var(--switch-thumb-size) - var(--switch-inset));
+    background: var(--text-on-accent, #fff);
 }
 
 .switch input:focus-visible + .switch-track {
-    box-shadow: 0 0 0 2px var(--border-focus);
+    outline: 2px solid var(--accent-primary);
+    outline-offset: 3px;
 }
 
-.switch input:disabled {
-    cursor: not-allowed;
-}
+.switch input:disabled { cursor: not-allowed; }
+.switch input:disabled + .switch-track { opacity: .5; }
 
-.switch input:disabled + .switch-track,
-.switch input:disabled ~ .switch-thumb {
-    opacity: 0.5;
+@media (prefers-reduced-motion: reduce) {
+    .switch-track, .switch-thumb { transition: none; }
 }
 
 @media (max-width: 640px) {
@@ -1766,4 +1773,68 @@ select option {
     clip: rect(0, 0, 0, 0);
     white-space: nowrap;
     border-width: 0;
+}
+
+.confirmation-dialog {
+    width: min(28rem, calc(100% - 2rem));
+    max-height: calc(100% - 2rem);
+    margin: auto;
+    overflow-y: auto;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    border-color: var(--border-secondary);
+}
+
+.confirmation-dialog::backdrop {
+    background: rgb(0 0 0 / 70%);
+}
+
+
+.automation-rule-dialog {
+    width: min(48rem, calc(100% - 1rem));
+    max-height: calc(100dvh - 1rem);
+    margin: auto;
+    overflow: hidden;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    border-color: var(--border-secondary);
+}
+
+.automation-rule-dialog[open] {
+    display: flex;
+    flex-direction: column;
+    overflow-wrap: anywhere;
+}
+
+.automation-rule-dialog::backdrop {
+    background: rgb(0 0 0 / 70%);
+}
+
+
+.automation-rule-dialog__body {
+    flex: 1 1 auto;
+    min-block-size: 0;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+}
+
+.automation-run-items {
+    max-block-size: 16rem;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+}
+
+.theme-editor-dialog {
+    width: min(48rem, calc(100% - 1rem));
+    max-height: calc(100dvh - 1rem);
+    margin: auto;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    border-color: var(--border-secondary);
+}
+
+.theme-editor-dialog::backdrop {
+    background: rgb(0 0 0 / 70%);
 }

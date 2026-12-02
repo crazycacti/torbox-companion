@@ -18,7 +18,7 @@ use std::net::{IpAddr, SocketAddr};
 #[cfg(feature = "ssr")]
 use std::sync::Mutex;
 #[cfg(feature = "ssr")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "ssr")]
 // Default leaves room for torrent/NZB multipart uploads. Override with TORBOX_PROXY_MAX_BODY_MB.
@@ -279,6 +279,29 @@ fn is_allowed_main_api_path(path: &str) -> bool {
 }
 
 #[cfg(feature = "ssr")]
+fn dashboard_request_timeout(path: &str) -> Option<Duration> {
+    // Only JSON requests used by polling and sign-in have a full-response deadline.
+    matches!(
+        path,
+        "/v1/api/torrents/mylist"
+            | "/v1/api/webdl/mylist"
+            | "/v1/api/usenet/mylist"
+            | "/v1/api/queued/getqueued"
+            | "/v1/api/user/me"
+    )
+    .then_some(Duration::from_secs(30))
+}
+
+#[cfg(feature = "ssr")]
+fn upstream_get_error(error: reqwest::Error) -> StatusCode {
+    if error.is_timeout() {
+        StatusCode::GATEWAY_TIMEOUT
+    } else {
+        StatusCode::BAD_GATEWAY
+    }
+}
+
+#[cfg(feature = "ssr")]
 async fn proxy_main_api_get(
     Path(path): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
@@ -303,6 +326,9 @@ async fn proxy_main_api_get(
         .build()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .get(&target_url);
+    if let Some(timeout) = dashboard_request_timeout(&target_path) {
+        upstream_request = upstream_request.timeout(timeout);
+    }
     
     for (key, value) in query_params.iter() {
         upstream_request = upstream_request.query(&[(key, value)]);
@@ -316,7 +342,7 @@ async fn proxy_main_api_get(
     let response = upstream_request
         .send()
         .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        .map_err(upstream_get_error)?;
     
     let status = response.status();
     let mut response_builder = Response::builder().status(status);
@@ -336,31 +362,20 @@ async fn proxy_main_api_get(
     let body_bytes = response
         .bytes()
         .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        .map_err(upstream_get_error)?;
     
     Ok(response_builder.body(Body::from(body_bytes)).unwrap())
 }
 
 #[cfg(feature = "ssr")]
 async fn proxy_search_api_get(
-    Path(path): Path<String>,
-    Query(query): Query<std::collections::HashMap<String, String>>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     headers: HeaderMap,
-    ) -> Result<Response, StatusCode> {
-    let target_path = normalize_proxy_path(path);
-    
-    let target_url = format!("{}{}", SEARCH_API_BASE, target_path);
-    
-    let full_url = if !query.is_empty() {
-        let query_string: Vec<String> = query
-            .iter()
-            .map(|(k, v)| format!("{}={}", k, v))
-            .collect();
-        format!("{}?{}", target_url, query_string.join("&"))
-    } else {
-        target_url
-    };
-    
+) -> Result<Response, StatusCode> {
+    let target = uri.path_and_query().and_then(|target| target.as_str().strip_prefix("/api/search"))
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let full_url = format!("{SEARCH_API_BASE}{target}");
+
     let mut upstream_request = reqwest::Client::builder()
         .build()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -754,4 +769,30 @@ async fn proxy_relay_api_with_body(
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     
     Ok(response_builder.body(Body::from(body_bytes)).unwrap())
+}
+
+#[cfg(all(feature = "ssr", test))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_api_deadline_spares_media_and_large_downloads() {
+        for path in [
+            "/v1/api/torrents/mylist",
+            "/v1/api/webdl/mylist",
+            "/v1/api/usenet/mylist",
+            "/v1/api/queued/getqueued",
+            "/v1/api/user/me",
+        ] {
+            assert_eq!(dashboard_request_timeout(path), Some(Duration::from_secs(30)));
+        }
+
+        for path in [
+            "/v1/api/torrents/requestdl",
+            "/v1/api/stream/getstreamdata",
+            "/v1/api/speedtest",
+        ] {
+            assert_eq!(dashboard_request_timeout(path), None);
+        }
+    }
 }

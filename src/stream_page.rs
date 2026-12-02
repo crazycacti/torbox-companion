@@ -425,7 +425,7 @@ pub fn StreamPage() -> impl IntoView {
                 background: rgba(28, 28, 28, 0.95);
                 border: 1px solid rgba(255, 255, 255, 0.1);
                 border-radius: 8px;
-                min-width: 240px;
+                width: min(17rem, calc(100dvw - 1.5rem));
                 padding: 8px 0;
                 display: none;
                 box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5);
@@ -437,9 +437,8 @@ pub fn StreamPage() -> impl IntoView {
             }
 
             .settings-item {
-                display: flex;
-                align-items: center;
-                justify-content: space-between;
+                display: grid;
+                gap: 6px;
                 padding: 12px 16px;
                 color: var(--text-primary);
                 cursor: pointer;
@@ -572,7 +571,7 @@ pub fn StreamPage() -> impl IntoView {
             <div class="player-container" id="player-container">
                 <div class="player-header">
                         <h1>"TorBox Stream Player"</h1>
-                        <button class="close-btn" onclick="window.close()" title="Close (Esc)" aria-label="Close player">
+                        <button class="close-btn" onclick="if (window.opener) { window.close(); } else { window.location.assign('/dashboard'); }" title="Close player" aria-label="Close player">
                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" aria-hidden="true">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
                             </svg>
@@ -645,15 +644,19 @@ pub fn StreamPage() -> impl IntoView {
                                         <div class="settings-dropdown">
                                             <div class="settings-item">
                                                 <span>"Audio Track"</span>
-                                                <select id="audio-track-settings">
-                                                    <option value="">"Loading..."</option>
-                                                </select>
+                                                <torbox-select>
+                                                    <select id="audio-track-settings" aria-label="Audio track">
+                                                        <option value="">"Loading..."</option>
+                                                    </select>
+                                                </torbox-select>
                                             </div>
                                             <div class="settings-item">
                                                 <span>"Subtitles"</span>
-                                                <select id="subtitle-track-settings">
-                                                    <option value="">"None"</option>
-                                                </select>
+                                                <torbox-select>
+                                                    <select id="subtitle-track-settings" aria-label="Subtitles">
+                                                        <option value="">"None"</option>
+                                                    </select>
+                                                </torbox-select>
                                             </div>
                                         </div>
                                     </div>
@@ -672,7 +675,11 @@ pub fn StreamPage() -> impl IntoView {
                     </div>
                 </div>
 
-            <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+            <script
+                src="https://cdn.jsdelivr.net/npm/hls.js@1.7.4/dist/hls.min.js"
+                integrity="sha384-p9vgU/7IYJWd3I4STrtqxqR/2cAQlhIX7D/HrTnIMEjjcUox165b7se7sxmm3zDg"
+                crossorigin="anonymous"
+            ></script>
             <script>
                 {r#"
                     const urlParams = new URLSearchParams(window.location.search);
@@ -698,7 +705,7 @@ pub fn StreamPage() -> impl IntoView {
 
                     if (metadataJson) {
                         try {
-                            metadata = JSON.parse(decodeURIComponent(metadataJson));
+                            metadata = JSON.parse(metadataJson);
                         } catch (e) {
                             console.error('Failed to parse metadata:', e);
                         }
@@ -1093,7 +1100,7 @@ pub fn StreamPage() -> impl IntoView {
                         const subtitleUrlsJson = urlParams.get('subtitle_urls');
                         if (subtitleUrlsJson) {
                             try {
-                                const subtitleUrls = JSON.parse(decodeURIComponent(subtitleUrlsJson));
+                                const subtitleUrls = JSON.parse(subtitleUrlsJson);
                                 window.subtitleUrls = subtitleUrls;
                                 if (!metadata && subtitleUrls && subtitleUrls.length > 0) {
                                     populateSubtitleTracks();
@@ -1400,7 +1407,7 @@ pub fn StreamPage() -> impl IntoView {
                         let volumeTimeout = null;
 
                         videoWrapper.addEventListener('wheel', (e) => {
-                            if (!currentVideo || isTouchDevice) return;
+                            if (!currentVideo || isTouchDevice || settingsMenu.contains(e.target)) return;
                             
                             e.preventDefault();
                             
@@ -1429,7 +1436,7 @@ pub fn StreamPage() -> impl IntoView {
                             showControls();
                         }, { passive: false });
 
-                        if (Hls.isSupported()) {
+                        if (window.Hls?.isSupported()) {
                             hlsInstance = new Hls({
                                 enableWorker: true,
                                 lowLatencyMode: false,
@@ -1478,6 +1485,7 @@ pub fn StreamPage() -> impl IntoView {
                                         const audioSelect = document.getElementById('audio-track-settings');
                                         if (audioSelect && audioSelect.options[targetAudioIndex]) {
                                             audioSelect.selectedIndex = targetAudioIndex;
+                                            audioSelect.closest('torbox-select')?.sync?.();
                                         }
                                     }
                                     
@@ -1616,6 +1624,10 @@ pub fn StreamPage() -> impl IntoView {
                     }
 
                     document.addEventListener('keydown', (e) => {
+                        if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey ||
+                            e.target.closest?.('button, select, torbox-select, input, textarea, a, [contenteditable]')) {
+                            return;
+                        }
                         const video = document.getElementById('video-player');
                         if (!video) return;
                         

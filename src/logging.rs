@@ -21,7 +21,6 @@ pub async fn logging_middleware(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let uri = request.uri().clone();
     let path = uri.path();
-    let query = uri.query();
 
     let headers = request.headers();
     let sanitized_headers = sanitize_headers(headers);
@@ -71,15 +70,6 @@ pub async fn logging_middleware(request: Request, next: Next) -> Response {
             format!("{}", method),
             path.to_string(),
         ];
-
-        if let Some(query) = query {
-            let query_display = if query.len() > 50 {
-                format!("{}...", &query[..50])
-            } else {
-                query.to_string()
-            };
-            log_parts.push(format!("?{}", query_display));
-        }
 
         log_parts.push(format!("{} {}", status_icon, status.as_u16()));
 

@@ -9,6 +9,31 @@ pub struct TorboxClient {
 }
 
 impl TorboxClient {
+    async fn submit_multipart(
+        &self,
+        path: &str,
+        request: &impl Serialize,
+        file: Option<reqwest::multipart::Part>,
+    ) -> Result<ApiResponse<serde_json::Value>, ApiError> {
+        let fields = serde_json::to_value(request).map_err(|_| ApiError::ValidationError)?;
+        let mut form = reqwest::multipart::Form::new();
+        for (key, value) in fields.as_object().ok_or(ApiError::ValidationError)? {
+            if value.is_null() || (key == "file" && file.is_some()) {
+                continue;
+            }
+            let text = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
+            form = form.text(key.to_owned(), text);
+        }
+        if let Some(file) = file {
+            form = form.part("file", file);
+        }
+        let response = self.client.post(self.build_api_url(path))
+            .bearer_auth(&self.config.api_key)
+            .multipart(form)
+            .send().await.map_err(|_| ApiError::NetworkError)?;
+        Self::handle_response(response).await
+    }
+
     pub fn new(api_key: String) -> Self {
         let mut config = ApiConfig::default();
         config.api_key = api_key;
@@ -78,6 +103,14 @@ impl TorboxClient {
             }
         }
     }
+
+    fn build_search_query_url(&self, path: &str, term: &str) -> Result<String, ApiError> {
+        let mut url = reqwest::Url::parse(&self.build_search_api_url(path))
+            .map_err(|_| ApiError::ServerError)?;
+        url.path_segments_mut().map_err(|_| ApiError::ServerError)?.push(term);
+        Ok(url.into())
+    }
+
     
     fn build_relay_api_url(&self, path: &str) -> String {
         #[cfg(target_arch = "wasm32")]
@@ -410,10 +443,15 @@ impl TorboxClient {
     }
 
     pub async fn async_create_torrent(&self, request: CreateTorrentRequest) -> Result<ApiResponse<serde_json::Value>, ApiError> {
-        let url = self.build_api_url("/v1/api/torrents/asynccreatetorrent");
-        
-        let response = self.request(reqwest::Method::POST, url, Some(&request)).await?;
-        Self::handle_response(response).await
+        self.async_create_torrent_multipart(request, None).await
+    }
+
+    pub async fn async_create_torrent_multipart(
+        &self,
+        request: CreateTorrentRequest,
+        file: Option<reqwest::multipart::Part>,
+    ) -> Result<ApiResponse<serde_json::Value>, ApiError> {
+        self.submit_multipart("/v1/api/torrents/asynccreatetorrent", &request, file).await
     }
 
     pub async fn control_torrent(&self, operation: String, torrent_id: i32, all: bool) -> Result<ApiResponse<String>, ApiError> {
@@ -504,14 +542,20 @@ impl TorboxClient {
     pub async fn create_web_download(&self, request: CreateWebDownloadRequest) -> Result<ApiResponse<serde_json::Value>, ApiError> {
         let url = self.build_api_url("/v1/api/webdl/createwebdownload");
         
-        let response = self.request(reqwest::Method::POST, url, Some(&request)).await?;
+        let response = self.client.post(url)
+            .bearer_auth(&self.config.api_key)
+            .form(&request)
+            .send().await.map_err(|_| ApiError::NetworkError)?;
         Self::handle_response(response).await
     }
 
     pub async fn async_create_web_download(&self, request: CreateWebDownloadRequest) -> Result<ApiResponse<serde_json::Value>, ApiError> {
         let url = self.build_api_url("/v1/api/webdl/asynccreatewebdownload");
         
-        let response = self.request(reqwest::Method::POST, url, Some(&request)).await?;
+        let response = self.client.post(url)
+            .bearer_auth(&self.config.api_key)
+            .form(&request)
+            .send().await.map_err(|_| ApiError::NetworkError)?;
         Self::handle_response(response).await
     }
 
@@ -663,10 +707,15 @@ impl TorboxClient {
     }
 
     pub async fn async_create_usenet_download(&self, request: CreateUsenetDownloadRequest) -> Result<ApiResponse<serde_json::Value>, ApiError> {
-        let url = self.build_api_url("/v1/api/usenet/asynccreateusenetdownload");
-        
-        let response = self.request(reqwest::Method::POST, url, Some(&request)).await?;
-        Self::handle_response(response).await
+        self.async_create_usenet_download_multipart(request, None).await
+    }
+
+    pub async fn async_create_usenet_download_multipart(
+        &self,
+        request: CreateUsenetDownloadRequest,
+        file: Option<reqwest::multipart::Part>,
+    ) -> Result<ApiResponse<serde_json::Value>, ApiError> {
+        self.submit_multipart("/v1/api/usenet/asynccreateusenetdownload", &request, file).await
     }
 
     pub async fn control_usenet_download(&self, operation: String, usenet_id: i32, all: bool) -> Result<ApiResponse<String>, ApiError> {
@@ -800,7 +849,7 @@ impl TorboxClient {
     }
 
     pub async fn search_torrents(&self, query: String, metadata: Option<bool>, check_cache: Option<bool>, check_owned: Option<bool>, search_user_engines: Option<bool>) -> Result<SearchApiResponse<SearchTorrentsResponse>, ApiError> {
-        let mut url = self.build_search_api_url(&format!("/torrents/search/{}", query));
+        let mut url = self.build_search_query_url("/torrents/search", &query)?;
         let mut params = Vec::new();
         
         if let Some(m) = metadata {
@@ -830,7 +879,7 @@ impl TorboxClient {
     }
 
     pub async fn search_usenet(&self, query: String, metadata: Option<bool>, season: Option<i32>, episode: Option<i32>, check_cache: Option<bool>, check_owned: Option<bool>, search_user_engines: Option<bool>) -> Result<SearchApiResponse<SearchUsenetResponse>, ApiError> {
-        let mut url = self.build_search_api_url(&format!("/usenet/search/{}", query));
+        let mut url = self.build_search_query_url("/usenet/search", &query)?;
         let mut params = Vec::new();
         
         if let Some(m) = metadata {
@@ -866,7 +915,7 @@ impl TorboxClient {
     }
 
     pub async fn search_metadata(&self, query: String) -> Result<SearchApiResponse<Vec<SearchMetadata>>, ApiError> {
-        let url = self.build_search_api_url(&format!("/search/{}", query));
+        let url = self.build_search_query_url("/search", &query)?;
         
         let response = self.client.get(&url)
             .header("User-Agent", "TorboxCompanion/1.0")

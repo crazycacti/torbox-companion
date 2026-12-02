@@ -279,7 +279,7 @@ impl Database {
         Ok(hashes)
     }
 
-    pub async fn save_rule(&self, rule: &AutomationRule) -> Result<i64, String> {
+    pub async fn save_rule(&self, rule: &AutomationRule, max_rules: i64) -> Result<Option<i64>, String> {
         let conn = self.conn.lock().await;
 
         let trigger_json = serde_json::to_string(&rule.trigger_config)
@@ -290,22 +290,22 @@ impl Database {
             .map_err(|e| format!("Failed to serialize action_config: {}", e))?;
 
         if let Some(id) = rule.id {
-            conn.execute(
+            let changed = conn.execute(
                 "UPDATE automation_rules 
                  SET name = ?, enabled = ?, trigger_config = ?, conditions = ?, action_config = ?, updated_at = CURRENT_TIMESTAMP
                  WHERE id = ? AND api_key_hash = ?",
                 params![rule.name, rule.enabled, trigger_json, conditions_json, action_json, id, rule.api_key_hash],
             )
             .map_err(|e| format!("Failed to update rule: {}", e))?;
-            Ok(id)
+            Ok((changed == 1).then_some(id))
         } else {
-            conn.execute(
+            let changed = conn.execute(
                 "INSERT INTO automation_rules (api_key_hash, name, enabled, trigger_config, conditions, action_config)
-                 VALUES (?, ?, ?, ?, ?, ?)",
-                params![rule.api_key_hash, rule.name, rule.enabled, trigger_json, conditions_json, action_json],
+                 SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM automation_rules WHERE api_key_hash = ?) < ?",
+                params![rule.api_key_hash, rule.name, rule.enabled, trigger_json, conditions_json, action_json, rule.api_key_hash, max_rules],
             )
             .map_err(|e| format!("Failed to insert rule: {}", e))?;
-            Ok(conn.last_insert_rowid())
+            Ok((changed == 1).then(|| conn.last_insert_rowid()))
         }
     }
 
@@ -371,7 +371,7 @@ impl Database {
             )
             .map_err(|e| format!("Failed to prepare statement: {}", e))?;
 
-        let rules = stmt
+        let rows = stmt
             .query_map([], |row| {
                 let trigger_json: String = row.get(4)?;
                 let conditions_json: String = row.get(5)?;
@@ -392,9 +392,14 @@ impl Database {
                     updated_at: row.get(8)?,
                 })
             })
-            .map_err(|e| format!("Failed to query rules: {}", e))?
-            .collect::<Result<Vec<AutomationRule>, _>>()
-            .map_err(|e| format!("Failed to collect rules: {}", e))?;
+            .map_err(|e| format!("Failed to query rules: {}", e))?;
+        let mut rules = Vec::new();
+        for row in rows {
+            match row {
+                Ok(rule) => rules.push(rule),
+                Err(error) => leptos::logging::error!("Cannot load an enabled automation rule: {error}"),
+            }
+        }
 
         Ok(rules)
     }
@@ -437,9 +442,11 @@ impl Database {
     }
 
     pub async fn delete_rule(&self, rule_id: i64, api_key_hash: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().await;
+        let mut conn = self.conn.lock().await;
+        let transaction = conn.transaction()
+            .map_err(|error| format!("Could not begin rule deletion: {error}"))?;
 
-        let rule_exists = conn
+        let rule_exists = transaction
             .query_row(
                 "SELECT COUNT(*) FROM automation_rules WHERE id = ? AND api_key_hash = ?",
                 params![rule_id, api_key_hash],
@@ -451,19 +458,20 @@ impl Database {
             return Ok(false);
         }
 
-        conn.execute(
+        transaction.execute(
             "DELETE FROM rule_execution_log WHERE rule_id = ?",
             params![rule_id],
         )
         .map_err(|e| format!("Failed to delete execution logs: {}", e))?;
 
-        let rows_affected = conn
+        let rows_affected = transaction
             .execute(
                 "DELETE FROM automation_rules WHERE id = ? AND api_key_hash = ?",
                 params![rule_id, api_key_hash],
             )
             .map_err(|e| format!("Failed to delete rule: {}", e))?;
 
+        transaction.commit().map_err(|error| format!("Could not commit rule deletion: {error}"))?;
         Ok(rows_affected > 0)
     }
 
@@ -515,13 +523,13 @@ impl Database {
     ) -> Result<Vec<ExecutionLog>, String> {
         let conn = self.conn.lock().await;
 
-        let max_limit = limit.min(1000);
+        let max_limit = limit.clamp(0, 1000);
         let query = if let Some(_id) = rule_id {
             "SELECT id, rule_id, rule_name, api_key_hash, execution_type, items_processed, total_items, success, error_message, processed_items, executed_at, partial
-             FROM rule_execution_log WHERE rule_id = ? AND api_key_hash = ? ORDER BY executed_at DESC LIMIT ?"
+             FROM rule_execution_log WHERE rule_id = ? AND api_key_hash = ? ORDER BY executed_at DESC, id DESC LIMIT ?"
         } else {
             "SELECT id, rule_id, rule_name, api_key_hash, execution_type, items_processed, total_items, success, error_message, processed_items, executed_at, partial
-             FROM rule_execution_log WHERE api_key_hash = ? ORDER BY executed_at DESC LIMIT ?"
+             FROM rule_execution_log WHERE api_key_hash = ? ORDER BY executed_at DESC, id DESC LIMIT ?"
         };
 
         let mut stmt = conn

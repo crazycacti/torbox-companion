@@ -43,7 +43,7 @@ pub fn NetworkActivityChart() -> impl IntoView {
     let downloads = use_context::<ReadSignal<Vec<DownloadItem>>>()
         .expect("Downloads signal should be provided by OverviewTab");
 
-    let current_speeds = Memo::new(move |_| calculate_total_speeds(&downloads.get()));
+    let current_speeds = Memo::new(move |_| downloads.with(|items| calculate_total_speeds(items)));
     
     let data_points = RwSignal::new(VecDeque::<DataPoint>::new());
     let is_collapsed = RwSignal::new(true);
@@ -161,32 +161,11 @@ pub fn NetworkActivityChart() -> impl IntoView {
     };
     
     #[cfg(target_arch = "wasm32")]
-    {
-        let canvas_ref_resize = canvas_ref.clone();
-        let data_points_resize = data_points.clone();
-        spawn_local(async move {
-            use wasm_bindgen_futures::JsFuture;
-            use web_sys::js_sys::Promise;
-            use wasm_bindgen::closure::Closure;
-            use wasm_bindgen::JsCast;
-            
-            let closure = Closure::wrap(Box::new(move || {
-                let canvas_ref_clone = canvas_ref_resize.clone();
-                let data_points_clone = data_points_resize.get();
-                let hovered_point_clone = hovered_point.clone();
-                spawn_local(async move {
-                    let promise = Promise::resolve(&wasm_bindgen::JsValue::UNDEFINED);
-                    let _ = JsFuture::from(promise).await;
-                    draw_chart(&canvas_ref_clone, &data_points_clone, &hovered_point_clone);
-                });
-            }) as Box<dyn FnMut()>);
-            
-            if let Some(window) = web_sys::window() {
-                window.add_event_listener_with_callback("resize", closure.as_ref().unchecked_ref()).ok();
-                closure.forget();
-            }
-        });
-    }
+    leptos_use::use_event_listener(leptos_use::use_window(), leptos::ev::resize, move |_| {
+        if let Some(points) = data_points.try_get_untracked() {
+            draw_chart(&canvas_ref, &points, &hovered_point);
+        }
+    });
 
     view! {
         <div class="mt-4 mb-4 rounded-xl border" 
