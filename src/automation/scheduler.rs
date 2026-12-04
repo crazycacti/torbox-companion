@@ -11,10 +11,16 @@ pub const MIN_CRON_GAP_MINUTES: i64 = 30;
 const CRON_GAP_SAMPLE_SIZE: usize = 64;
 
 pub fn check_cron_min_gap(expression: &str) -> Result<(), String> {
-    use std::str::FromStr;
-    let schedule = cron::Schedule::from_str(expression.trim())
+    let schedule = croner::parser::CronParser::builder()
+        .seconds(croner::parser::Seconds::Required)
+        .dom_and_dow(true)
+        .build()
+        .parse(expression.trim())
         .map_err(|e| format!("Invalid cron expression: {}", e))?;
-    let runs: Vec<_> = schedule.upcoming(chrono::Utc).take(CRON_GAP_SAMPLE_SIZE).collect();
+    let runs: Vec<_> = schedule
+        .iter_after(chrono::Utc::now())
+        .take(CRON_GAP_SAMPLE_SIZE)
+        .collect();
     if runs.is_empty() {
         return Err("Cron expression never runs".to_string());
     }

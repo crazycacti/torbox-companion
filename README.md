@@ -12,14 +12,14 @@ An alternative UI for TorBox. Manage downloads, streaming, and automation rules.
 
 ### Prerequisites
 
-- [Rust](https://www.rust-lang.org/tools/install) (nightly; the Leptos `nightly` feature is enabled)
+- [Rust](https://www.rust-lang.org/tools/install) 1.100 or newer (stable)
 - [cargo-leptos](https://github.com/leptos-rs/cargo-leptos)
 - Docker (optional)
 
 ### Install cargo-leptos
 
 ```bash
-cargo install cargo-leptos --locked
+cargo install cargo-leptos --version 0.3.13 --locked
 ```
 
 ### Run
@@ -42,7 +42,7 @@ cargo leptos build --release
 
 ## Requirements
 
-- Rust 1.70+
+- Rust 1.100+
 - TorBox API key ([get one here](https://torbox.app/settings))
 
 ## Features
