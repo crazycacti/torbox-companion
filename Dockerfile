@@ -99,7 +99,7 @@ LABEL org.opencontainers.image.source="https://github.com/crazycacti/torbox-comp
 LABEL org.opencontainers.image.version="${VERSION}"
 LABEL org.opencontainers.image.created="${BUILD_DATE}"
 LABEL org.opencontainers.image.revision="${VCS_REF}"
-LABEL org.opencontainers.image.licenses="AGPL-3.0"
+LABEL org.opencontainers.image.licenses="GPL-3.0-or-later"
 
 WORKDIR /app
 ENV LEPTOS_SITE_ADDR=0.0.0.0:3000
