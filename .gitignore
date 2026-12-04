@@ -22,3 +22,6 @@ docs/
 API_DOCUMENTATION.md
 
 data/
+.env
+.env.*
+!.env.example
