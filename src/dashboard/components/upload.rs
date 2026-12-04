@@ -1,10 +1,7 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use leptos::logging::log;
 #[cfg(target_arch = "wasm32")]
 use web_sys;
-#[cfg(target_arch = "wasm32")]
-use wasm_bindgen::JsCast;
 use crate::api::{TorboxClient, CreateTorrentRequest, CreateUsenetDownloadRequest, CreateWebDownloadRequest};
 use crate::dashboard::components::loading_spinner::{LoadingSpinner, SpinnerSize, SpinnerVariant};
 
@@ -27,330 +24,111 @@ pub fn UploadComponent() -> impl IntoView {
     let upload_progress = RwSignal::new(0);
     let upload_total = RwSignal::new(0);
     
-    let seed_duration = RwSignal::new(1i32);
+    let seeding = RwSignal::new(1i32);
     let allow_zip = RwSignal::new(false);
     let as_queued = RwSignal::new(false);
     let add_only_if_cached = RwSignal::new(false);
     
-    let is_dragging = RwSignal::new(false);
+    let torrent_files = UploadFiles::new_local(Vec::new());
+    let nzb_files = UploadFiles::new_local(Vec::new());
     let upload_errors = RwSignal::new(Vec::<(String, String)>::new());
     
     let toggle_collapse = move |_| {
         is_collapsed.update(|c| *c = !*c);
     };
     
-    #[cfg(target_arch = "wasm32")]
-    let handle_drop = {
-        let is_dragging_clone = is_dragging.clone();
-        let torrent_links_clone = torrent_links.clone();
-        let nzb_links_clone = nzb_links.clone();
-        let web_links_clone = web_links.clone();
-        move |ev: web_sys::DragEvent, upload_type_val: UploadType| {
-            ev.prevent_default();
-            is_dragging_clone.set(false);
-            
-            if let Some(data_transfer) = ev.data_transfer() {
-                if let Some(files) = data_transfer.files() {
-                    let mut file_names = Vec::new();
-                    for i in 0..files.length() {
-                        if let Some(file) = files.get(i) {
-                            let file: web_sys::File = file.dyn_into().unwrap();
-                            let file_name = file.name();
-                            
-                            // Check file extension matches upload type
-                            let matches = match upload_type_val {
-                                UploadType::Torrents => file_name.ends_with(".torrent"),
-                                UploadType::NZB => file_name.ends_with(".nzb"),
-                                UploadType::WebLinks => false,
-                            };
-                            
-                            if matches {
-                                file_names.push(file_name);
-                            }
-                        }
-                    }
-                    
-                    if !file_names.is_empty() {
-                        let files_signal = match upload_type_val {
-                            UploadType::Torrents => torrent_links_clone.clone(),
-                            UploadType::NZB => nzb_links_clone.clone(),
-                            UploadType::WebLinks => web_links_clone.clone(),
-                        };
-                        files_signal.set(file_names.join("\n"));
-                    }
-                }
-            }
-        }
-    };
-    
-    #[cfg(not(target_arch = "wasm32"))]
-    let handle_drop = move |_ev: (), _upload_type_val: UploadType| {};
-    
-    #[cfg(target_arch = "wasm32")]
-    let handle_drag_over = {
-        let is_dragging_clone = is_dragging.clone();
-        move |ev: web_sys::DragEvent| {
-            ev.prevent_default();
-            is_dragging_clone.set(true);
-        }
-    };
-    
-    #[cfg(not(target_arch = "wasm32"))]
-    let handle_drag_over = move |_ev: ()| {};
-    
-    #[cfg(target_arch = "wasm32")]
-    let handle_drag_leave = {
-        let is_dragging_clone = is_dragging.clone();
-        move |_: ()| {
-            is_dragging_clone.set(false);
-        }
-    };
-    
-    #[cfg(not(target_arch = "wasm32"))]
-    let handle_drag_leave = move |_: ()| {};
-    
-    let parse_links = move |text: String| -> Vec<String> {
-        text.lines()
-            .map(|line| line.trim().to_string())
-            .filter(|line| !line.is_empty())
-            .collect()
-    };
-    
-    let handle_file_select = move |upload_type_val: UploadType| {
+    let process_uploads = move || {
         #[cfg(target_arch = "wasm32")]
         {
-            if let Some(window) = web_sys::window() {
-                if let Some(document) = window.document() {
-                    let input = document.create_element("input").ok();
-                    if let Some(input) = input {
-                        let input: web_sys::HtmlInputElement = input.dyn_into().ok().unwrap();
-                        input.set_type("file");
-                        input.set_multiple(true);
-                        
-                        match upload_type_val {
-                            UploadType::Torrents => {
-                                input.set_accept(".torrent");
-                            }
-                            UploadType::NZB => {
-                                input.set_accept(".nzb");
-                            }
-                            UploadType::WebLinks => { 
-                                return;
-                            }
-                        }
-                        
-                        let files_signal = match upload_type_val {
-                            UploadType::Torrents => torrent_links.clone(),
-                            UploadType::NZB => nzb_links.clone(),
-                            UploadType::WebLinks => web_links.clone(),
+            if is_uploading.get_untracked() {
+                return;
+            }
+            let kind = upload_type.get_untracked();
+            let (field, selected) = match kind {
+                UploadType::Torrents => (torrent_links, Some(torrent_files)),
+                UploadType::NZB => (nzb_links, Some(nzb_files)),
+                UploadType::WebLinks => (web_links, None),
+            };
+            let original_links = field.get_untracked();
+            let links: Vec<_> = original_links.lines().map(str::trim).filter(|link| !link.is_empty()).map(str::to_owned).collect();
+            let files = selected.map(|files| files.get_untracked()).unwrap_or_default();
+            if links.is_empty() && files.is_empty() {
+                return;
+            }
+            let api_key = web_sys::window().and_then(|window| window.local_storage().ok().flatten())
+                .and_then(|storage| storage.get_item("api_key").ok().flatten())
+                .filter(|key| !key.is_empty());
+            let Some(api_key) = api_key else {
+                upload_errors.set(vec![("Upload".to_owned(), "Sign in again to upload downloads.".to_owned())]);
+                return;
+            };
+            let seed = seeding.get_untracked();
+            let zip = allow_zip.get_untracked();
+            let queued = as_queued.get_untracked();
+            let cached = add_only_if_cached.get_untracked();
+            is_uploading.set(true);
+            upload_progress.set(0);
+            upload_total.set((links.len() + files.len()) as i32);
+            upload_errors.set(Vec::new());
+            spawn_local(async move {
+                let client = TorboxClient::new(api_key);
+                let mut failed_links = Vec::new();
+                let mut failed_files = Vec::new();
+                let mut errors = Vec::new();
+                let items = links.into_iter().map(|link| (Some(link), None))
+                    .chain(files.into_iter().map(|file| (None, Some(file))));
+                for (index, (link, file)) in items.enumerate() {
+                    let label = link.clone().or_else(|| file.as_ref().map(|file| file.name())).unwrap_or_default();
+                    let result = async {
+                        let part = if let Some(file) = &file {
+                            let buffer = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await
+                                .map_err(|_| crate::api::ApiError::ValidationError)?;
+                            let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                            Some(reqwest::multipart::Part::bytes(bytes).file_name(file.name()))
+                        } else {
+                            None
                         };
-                        
-                        let on_change = wasm_bindgen::closure::Closure::wrap(Box::new(move |ev: web_sys::Event| {
-                            let target = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok());
-                            if let Some(input_elem) = target {
-                                if let Some(files) = input_elem.files() {
-                                    let mut file_names = Vec::new();
-                                    for i in 0..files.length() {
-                                        if let Some(file) = files.get(i) {
-                                            let file: web_sys::File = file.dyn_into().unwrap();
-                                            file_names.push(file.name());
-                                        }
-                                    }
-                                    if !file_names.is_empty() {
-                                        files_signal.set(file_names.join("\n"));
-                                    }
-                                }
-                            }
-                        }) as Box<dyn FnMut(web_sys::Event)>);
-                        
-                        input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
-                        on_change.forget();
-                        
-                        let _ = input.click();
-                    }
-                }
-            }
-        }
-    };
-    
-    let process_uploads = move || {
-        if is_uploading.get() {
-            return;
-        }
-        
-        is_uploading.set(true);
-        upload_progress.set(0);
-        upload_errors.set(Vec::new());
-        
-        let links_to_process = match upload_type.get() {
-            UploadType::Torrents => parse_links(torrent_links.get()),
-            UploadType::NZB => parse_links(nzb_links.get()),
-            UploadType::WebLinks => parse_links(web_links.get()),
-        };
-        
-        let total_items = links_to_process.len();
-        upload_total.set(total_items as i32);
-        
-        if total_items == 0 {
-            is_uploading.set(false);
-            return;
-        }
-        
-        let upload_type_val = upload_type.get();
-        let seed_duration_val = seed_duration.get();
-        let allow_zip_val = allow_zip.get();
-        let as_queued_val = as_queued.get();
-        let add_only_if_cached_val = add_only_if_cached.get();
-        
-        let progress_signal = upload_progress.clone();
-        let is_uploading_signal = is_uploading.clone();
-        let errors_signal = upload_errors.clone();
-        
-        spawn_local(async move {
-            #[cfg(target_arch = "wasm32")]
-            {
-                if let Some(window) = web_sys::window() {
-                    if let Ok(Some(storage)) = window.local_storage() {
-                        if let Ok(Some(api_key)) = storage.get_item("api_key") {
-                            if !api_key.is_empty() {
-                                let client = TorboxClient::new(api_key);
-                                let mut processed = 0;
-                            
-
-                                for link in links_to_process.iter() {
-                                    match upload_type_val {
-                                        UploadType::Torrents => {
-                                            let request = CreateTorrentRequest {
-                                                file: None,
-                                                magnet: Some(link.clone()),
-                                                seed: Some(seed_duration_val),
-                                                allow_zip: Some(allow_zip_val),
-                                                name: None,
-                                                as_queued: Some(as_queued_val),
-                                                add_only_if_cached: Some(add_only_if_cached_val),
-                                            };
-                                            
-                                            match client.async_create_torrent(request).await {
-                                                Ok(_) => {
-                                                    processed += 1;
-                                                    progress_signal.set(processed);
-                                                }
-                                                Err(e) => {
-                                                    log!("Failed to upload torrent link: {:?}", e);
-                                                    let error_msg = format!("{}", e);
-                                                    let status_code = match &e {
-                                                        crate::api::ApiError::HttpError { status_code, .. } => format!("Status: {}", status_code),
-                                                        crate::api::ApiError::RateLimitError => "Status: 429".to_string(),
-                                                        crate::api::ApiError::AuthenticationError => "Status: 401".to_string(),
-                                                        crate::api::ApiError::ValidationError => "Status: 400".to_string(),
-                                                        crate::api::ApiError::NotFoundError => "Status: 404".to_string(),
-                                                        crate::api::ApiError::ServerError => "Status: 500".to_string(),
-                                                        _ => "Unknown error".to_string(),
-                                                    };
-                                                    errors_signal.update(|errors| {
-                                                        errors.push((link.clone(), format!("{} ({})", error_msg, status_code)));
-                                                    });
-                                                    processed += 1;
-                                                    progress_signal.set(processed);
-                                                }
-                                            }
-                                        }
-                                        UploadType::NZB => {
-                                            let request = CreateUsenetDownloadRequest {
-                                                file: None,
-                                                link: Some(link.clone()),
-                                                name: None,
-                                                password: None,
-                                                post_processing: None,
-                                                as_queued: Some(as_queued_val),
-                                                add_only_if_cached: Some(add_only_if_cached_val),
-                                            };
-                                            
-                                            match client.async_create_usenet_download(request).await {
-                                                Ok(_) => {
-                                                    processed += 1;
-                                                    progress_signal.set(processed);
-                                                }
-                                                Err(e) => {
-                                                    log!("Failed to upload NZB link: {:?}", e);
-                                                    let error_msg = format!("{}", e);
-                                                    let status_code = match &e {
-                                                        crate::api::ApiError::HttpError { status_code, .. } => format!("Status: {}", status_code),
-                                                        crate::api::ApiError::RateLimitError => "Status: 429".to_string(),
-                                                        crate::api::ApiError::AuthenticationError => "Status: 401".to_string(),
-                                                        crate::api::ApiError::ValidationError => "Status: 400".to_string(),
-                                                        crate::api::ApiError::NotFoundError => "Status: 404".to_string(),
-                                                        crate::api::ApiError::ServerError => "Status: 500".to_string(),
-                                                        _ => "Unknown error".to_string(),
-                                                    };
-                                                    errors_signal.update(|errors| {
-                                                        errors.push((link.clone(), format!("{} ({})", error_msg, status_code)));
-                                                    });
-                                                    processed += 1;
-                                                    progress_signal.set(processed);
-                                                }
-                                            }
-                                        }
-                                        UploadType::WebLinks => {
-                                            let request = CreateWebDownloadRequest {
-                                                link: link.clone(),
-                                                password: None,
-                                                name: None,
-                                                as_queued: Some(as_queued_val),
-                                                add_only_if_cached: Some(add_only_if_cached_val),
-                                            };
-                                            
-                                            match client.async_create_web_download(request).await {
-                                                Ok(_) => {
-                                                    processed += 1;
-                                                    progress_signal.set(processed);
-                                                }
-                                                Err(e) => {
-                                                    log!("Failed to upload web link: {:?}", e);
-                                                    let error_msg = format!("{}", e);
-                                                    let status_code = match &e {
-                                                        crate::api::ApiError::HttpError { status_code, .. } => format!("Status: {}", status_code),
-                                                        crate::api::ApiError::RateLimitError => "Status: 429".to_string(),
-                                                        crate::api::ApiError::AuthenticationError => "Status: 401".to_string(),
-                                                        crate::api::ApiError::ValidationError => "Status: 400".to_string(),
-                                                        crate::api::ApiError::NotFoundError => "Status: 404".to_string(),
-                                                        crate::api::ApiError::ServerError => "Status: 500".to_string(),
-                                                        _ => "Unknown error".to_string(),
-                                                    };
-                                                    errors_signal.update(|errors| {
-                                                        errors.push((link.clone(), format!("{} ({})", error_msg, status_code)));
-                                                    });
-                                                    processed += 1;
-                                                    progress_signal.set(processed);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                
-                                if errors_signal.get().is_empty() {
-                                    match upload_type_val {
-                                        UploadType::Torrents => {
-                                            torrent_links.set(String::new());
-                                        }
-                                        UploadType::NZB => {
-                                            nzb_links.set(String::new());
-                                        }
-                                        UploadType::WebLinks => {
-                                            web_links.set(String::new());
-                                        }
-                                    }
-                                }
-                            }
+                        match kind {
+                            UploadType::Torrents => client.async_create_torrent_multipart(CreateTorrentRequest {
+                                file: None, magnet: link.clone(), seed: Some(seed), allow_zip: Some(zip),
+                                name: None, as_queued: Some(queued), add_only_if_cached: Some(cached),
+                            }, part).await,
+                            UploadType::NZB => client.async_create_usenet_download_multipart(CreateUsenetDownloadRequest {
+                                file: None, link: link.clone(), name: None, password: None, post_processing: None,
+                                as_queued: Some(queued), add_only_if_cached: Some(cached),
+                            }, part).await,
+                            UploadType::WebLinks => client.async_create_web_download(CreateWebDownloadRequest {
+                                name: None, password: None,
+                                link: link.clone().ok_or(crate::api::ApiError::ValidationError)?,
+                                as_queued: Some(queued), add_only_if_cached: Some(cached),
+                            }).await,
                         }
+                    }.await;
+                    if let Err(error) = result {
+                        if let Some(link) = link { failed_links.push(link); }
+                        if let Some(file) = file { failed_files.push(file); }
+                        errors.push((label, crate::api::format_api_error(&error)));
                     }
+                    upload_progress.try_set((index + 1) as i32);
                 }
-            }
-            
-            is_uploading_signal.set(false);
-        });
+                if field.try_get_untracked().as_deref() == Some(original_links.as_str()) {
+                    field.try_set(failed_links.join("\n"));
+                }
+                if let Some(selected) = selected {
+                    selected.try_set(failed_files);
+                }
+                upload_errors.try_set(errors);
+                is_uploading.try_set(false);
+            });
+        }
     };
-    
+
+    let has_uploads = move || match upload_type.get() {
+        UploadType::Torrents => torrent_files.with(|files| !files.is_empty()) || !torrent_links.with(|links| links.trim().is_empty()),
+        UploadType::NZB => nzb_files.with(|files| !files.is_empty()) || !nzb_links.with(|links| links.trim().is_empty()),
+        UploadType::WebLinks => !web_links.with(|links| links.trim().is_empty()),
+    };
+
     view! {
         <div class="w-full mb-4 sm:mb-6" style="position: relative; z-index: 5;">
             <div class="rounded-xl border" style="background-color: var(--bg-card); border-color: var(--border-secondary); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);">
@@ -436,82 +214,10 @@ pub fn UploadComponent() -> impl IntoView {
                             
                             {move || {
                                 let upload_type_val = upload_type.get();
-                                let is_dragging_val = is_dragging.get();
                                 match upload_type_val {
                                     UploadType::Torrents => view! {
                                         <div class="flex flex-col gap-4">
-                                            <div 
-                                                class="border-2 border-dashed rounded-lg p-6 transition-all cursor-pointer"
-                                                style=move || {
-                                                    if is_dragging_val {
-                                                        "border-color: var(--accent-primary); background-color: rgba(var(--accent-primary-rgb), 0.1);"
-                                                    } else {
-                                                        "border-color: var(--border-primary); background-color: var(--bg-secondary);"
-                                                    }
-                                                }
-                                                on:dragover=move |ev| {
-                                                    #[cfg(target_arch = "wasm32")]
-                                                    {
-                                                        if let Some(drag_ev) = ev.dyn_ref::<web_sys::DragEvent>() {
-                                                            drag_ev.prevent_default();
-                                                            is_dragging.set(true);
-                                                        }
-                                                    }
-                                                }
-                                                on:dragleave=move |_| is_dragging.set(false)
-                                                on:drop=move |ev| {
-                                                    #[cfg(target_arch = "wasm32")]
-                                                    {
-                                                        if let Some(drag_ev) = ev.dyn_ref::<web_sys::DragEvent>() {
-                                                            drag_ev.prevent_default();
-                                                            is_dragging.set(false);
-                                                            if let Some(data_transfer) = drag_ev.data_transfer() {
-                                                                if let Some(files) = data_transfer.files() {
-                                                                    let mut file_names = Vec::new();
-                                                                    for i in 0..files.length() {
-                                                                        if let Some(file) = files.get(i) {
-                                                                            let file: web_sys::File = file.dyn_into().unwrap();
-                                                                            let file_name = file.name();
-                                                                            if file_name.ends_with(".torrent") {
-                                                                                file_names.push(file_name);
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                    if !file_names.is_empty() {
-                                                                        torrent_links.set(file_names.join("\n"));
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                on:click=move |_| handle_file_select(UploadType::Torrents)
-                                            >
-                                                <div class="flex flex-col items-center justify-center gap-3 text-center">
-                                                    <svg class="w-8 h-8 sm:w-10 sm:h-10" fill="none" stroke="currentColor" viewBox="0 0 24 24" style="color: var(--text-secondary);">
-                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"></path>
-                                                    </svg>
-                                                    <div class="flex flex-col gap-1">
-                                                        <span class="text-sm font-medium" style="color: var(--text-primary);">
-                                                            "Drop .torrent files here or click to browse"
-                                                        </span>
-                                                        <span class="text-xs" style="color: var(--text-secondary);">
-                                                            "Supports multiple files"
-                                                        </span>
-                                                    </div>
-                                                    <button
-                                                        class="px-4 py-2 text-sm font-medium rounded-lg transition-colors"
-                                                        style="background-color: var(--accent-primary); color: white;"
-                                                        on:click=move |ev| {
-                                                            ev.stop_propagation();
-                                                            handle_file_select(UploadType::Torrents);
-                                                        }
-                                                    >
-                                                        "Browse Files"
-                                                    </button>
-                                                </div>
-                                            </div>
-                                            
+                                            <UploadFilePicker extension=".torrent" files=torrent_files busy=is_uploading/>
                                             <div class="flex flex-col gap-2">
                                                 <label class="text-sm font-medium" style="color: var(--text-primary);">"Or paste magnet links (one per line):"</label>
                                                 <textarea
@@ -554,103 +260,35 @@ pub fn UploadComponent() -> impl IntoView {
                                                     />
                                                     "Add only if cached"
                                                 </label>
-                                                <div class="flex items-center gap-2 text-sm" style="color: var(--text-primary);">
-                                                    <label for="seed-duration">"Seed Duration:"</label>
-                                                    <select
-                                                        id="seed-duration"
-                                                        class="px-2 py-1 rounded-md text-sm border"
-                                                        style="background-color: var(--bg-secondary); border-color: var(--border-primary); color: var(--text-primary);"
-                                                        prop:value=move || seed_duration.get().to_string()
-                                                        on:change=move |ev| {
-                                                            if let Ok(value) = event_target_value(&ev).parse::<i32>() {
-                                                                seed_duration.set(value);
+                                                <div class="grid gap-2 text-sm" style="color: var(--text-primary);">
+                                                    <label for="seeding">"Seeding"</label>
+                                                    <torbox-select>
+                                                        <select
+                                                            id="seeding"
+                                                            aria-label="Seeding"
+                                                            class="px-2 py-1 rounded-md text-sm border"
+                                                            style="background-color: var(--bg-secondary); border-color: var(--border-primary); color: var(--text-primary);"
+                                                            data-value=move || seeding.get().to_string()
+                                                            prop:value=move || seeding.get().to_string()
+                                                            on:change=move |ev| {
+                                                                if let Ok(value) = event_target_value(&ev).parse::<i32>() {
+                                                                    seeding.set(value);
+                                                                }
                                                             }
-                                                        }
-                                                    >
-                                                        <option value="0">"No Seeding"</option>
-                                                        <option value="1">"Short"</option>
-                                                        <option value="2">"Medium"</option>
-                                                        <option value="3">"Long"</option>
-                                                    </select>
+                                                        >
+                                                            <option value="1">"Automatic"</option>
+                                                            <option value="2">"Seed"</option>
+                                                            <option value="3">"Don’t seed"</option>
+                                                        </select>
+                                                    </torbox-select>
                                                 </div>
                                             </div>
                                         </div>
                                 }.into_any(),
                                 UploadType::NZB => view! {
                                     <div class="flex flex-col gap-4">
-                                        <div 
-                                            class="border-2 border-dashed rounded-lg p-6 transition-all cursor-pointer"
-                                            style=move || {
-                                                if is_dragging_val {
-                                                    "border-color: var(--accent-primary); background-color: rgba(var(--accent-primary-rgb), 0.1);"
-                                                } else {
-                                                    "border-color: var(--border-primary); background-color: var(--bg-secondary);"
-                                                }
-                                            }
-                                            on:dragover=move |ev| {
-                                                #[cfg(target_arch = "wasm32")]
-                                                {
-                                                    if let Some(drag_ev) = ev.dyn_ref::<web_sys::DragEvent>() {
-                                                        drag_ev.prevent_default();
-                                                        is_dragging.set(true);
-                                                    }
-                                                }
-                                            }
-                                            on:dragleave=move |_| is_dragging.set(false)
-                                            on:drop=move |ev| {
-                                                #[cfg(target_arch = "wasm32")]
-                                                {
-                                                    if let Some(drag_ev) = ev.dyn_ref::<web_sys::DragEvent>() {
-                                                        drag_ev.prevent_default();
-                                                        is_dragging.set(false);
-                                                        if let Some(data_transfer) = drag_ev.data_transfer() {
-                                                            if let Some(files) = data_transfer.files() {
-                                                                let mut file_names = Vec::new();
-                                                                for i in 0..files.length() {
-                                                                    if let Some(file) = files.get(i) {
-                                                                        let file: web_sys::File = file.dyn_into().unwrap();
-                                                                        let file_name = file.name();
-                                                                        if file_name.ends_with(".nzb") {
-                                                                            file_names.push(file_name);
-                                                                        }
-                                                                    }
-                                                                }
-                                                                if !file_names.is_empty() {
-                                                                    nzb_links.set(file_names.join("\n"));
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            on:click=move |_| handle_file_select(UploadType::NZB)
-                                        >
-                                            <div class="flex flex-col items-center justify-center gap-3 text-center">
-                                                <svg class="w-8 h-8 sm:w-10 sm:h-10" fill="none" stroke="currentColor" viewBox="0 0 24 24" style="color: var(--text-secondary);">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"></path>
-                                                </svg>
-                                                <div class="flex flex-col gap-1">
-                                                    <span class="text-sm font-medium" style="color: var(--text-primary);">
-                                                        "Drop .nzb files here or click to browse"
-                                                    </span>
-                                                    <span class="text-xs" style="color: var(--text-secondary);">
-                                                        "Supports multiple files"
-                                                    </span>
-                                                </div>
-                                                <button
-                                                    class="px-4 py-2 text-sm font-medium rounded-lg transition-colors"
-                                                    style="background-color: var(--accent-primary); color: white;"
-                                                    on:click=move |ev| {
-                                                        ev.stop_propagation();
-                                                        handle_file_select(UploadType::NZB);
-                                                    }
-                                                >
-                                                    "Browse Files"
-                                                </button>
-                                            </div>
-                                        </div>
-                                        
-                                        <div class="flex flex-col gap-2">
+                                            <UploadFilePicker extension=".nzb" files=nzb_files busy=is_uploading/>
+                                            <div class="flex flex-col gap-2">
                                             <label class="text-sm font-medium" style="color: var(--text-primary);">"Or paste NZB links (one per line):"</label>
                                             <textarea
                                                 class="w-full px-4 py-3 rounded-lg border transition-all text-sm resize-y min-h-[100px]"
@@ -762,7 +400,7 @@ pub fn UploadComponent() -> impl IntoView {
                                     class="px-5 sm:px-6 py-2.5 sm:py-3 rounded-lg transition-all font-medium flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
                                     style="background-color: var(--accent-primary); color: white; min-width: 100px;"
                                     on:click=move |_| process_uploads()
-                                    disabled=move || is_uploading.get() || (upload_type.get() == UploadType::Torrents && torrent_links.get().is_empty()) || (upload_type.get() == UploadType::NZB && nzb_links.get().is_empty()) || (upload_type.get() == UploadType::WebLinks && web_links.get().is_empty())
+                                    disabled=move || is_uploading.get() || !has_uploads()
                                 >
                                     <Show when=move || is_uploading.get()>
                                         <LoadingSpinner size=SpinnerSize::Small variant=SpinnerVariant::Default/>
@@ -774,6 +412,88 @@ pub fn UploadComponent() -> impl IntoView {
                     </div>
                 </Show>
             </div>
+        </div>
+    }
+}
+
+
+type UploadFiles = RwSignal<Vec<leptos::web_sys::File>, LocalStorage>;
+
+#[component]
+fn UploadFilePicker(extension: &'static str, files: UploadFiles, busy: RwSignal<bool>) -> impl IntoView {
+    let input = NodeRef::<leptos::html::Input>::new();
+    let dragging = RwSignal::new(false);
+    let invalid_selection = RwSignal::new(false);
+    #[cfg(target_arch = "wasm32")]
+    let pick = move |list: web_sys::FileList| {
+        let chosen: Vec<_> = (0..list.length()).filter_map(|index| list.get(index)).collect();
+        let count = chosen.len();
+        let accepted: Vec<_> = chosen.into_iter().filter(|file| file.name().to_ascii_lowercase().ends_with(extension)).collect();
+        invalid_selection.set(accepted.len() != count);
+        if !accepted.is_empty() {
+            files.update(|files| files.extend(accepted));
+        }
+    };
+    view! {
+        <div
+            class="border-2 border-dashed rounded-lg p-4"
+            style=move || if dragging.get() {
+                "border-color: var(--accent-primary);"
+            } else {
+                "border-color: var(--border-primary);"
+            }
+            on:dragover=move |event: leptos::ev::DragEvent| {
+                event.prevent_default();
+                if !busy.get_untracked() { dragging.set(true); }
+            }
+            on:dragleave=move |_| dragging.set(false)
+            on:drop=move |event: leptos::ev::DragEvent| {
+                event.prevent_default();
+                dragging.set(false);
+                #[cfg(target_arch = "wasm32")]
+                if !busy.get_untracked() {
+                    if let Some(list) = event.data_transfer().and_then(|data| data.files()) {
+                        pick(list);
+                    }
+                }
+            }
+        >
+            <input
+                type="file"
+                node_ref=input
+                aria-label=format!("{} files", extension)
+                accept=extension
+                multiple
+                hidden
+                disabled=move || busy.get()
+                on:change=move |_| {
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(input) = input.get_untracked() {
+                        if let Some(list) = input.files() { pick(list); }
+                        input.set_value("");
+                    }
+                }
+            />
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <p class="text-sm">{format!("Drop {} files here", extension)}</p>
+                <button type="button" class="toolbar-btn" disabled=move || busy.get() on:click=move |_| {
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(input) = input.get_untracked() { input.click(); }
+                }>"Browse files"</button>
+            </div>
+            <Show when=move || invalid_selection.get()>
+                <p role="alert" class="mt-2 text-sm" style="color: var(--error);">
+                    {format!("Only {} files can be added here.", extension)}
+                </p>
+            </Show>
+            <Show when=move || files.with(|files| !files.is_empty())>
+                <ul class="mt-3 text-sm" style="overflow-wrap: anywhere;">
+                    {move || files.with(|files| files.iter().map(|file| view! { <li>{file.name()}</li> }).collect_view())}
+                </ul>
+                <button type="button" class="toolbar-btn mt-2" disabled=move || busy.get()
+                    on:click=move |_| files.set(Vec::new())
+                >"Clear files"</button>
+            </Show>
         </div>
     }
 }

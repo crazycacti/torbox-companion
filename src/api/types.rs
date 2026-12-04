@@ -1,5 +1,13 @@
 use serde::{Deserialize, Serialize, Deserializer};
 
+fn deserialize_file_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 fn deserialize_categories<'de, D>(deserializer: D) -> Result<Option<Vec<serde_json::Value>>, D::Error>
 where
     D: Deserializer<'de>,
@@ -212,7 +220,8 @@ pub struct WebDownload {
     pub hash: String,
     pub name: String,
     pub auth_id: String,
-    pub server: i32,
+    pub server: Option<i32>,
+    pub original_url: Option<String>,
     pub size: i64,
     pub active: bool,
     pub created_at: String,
@@ -220,15 +229,20 @@ pub struct WebDownload {
     pub download_state: String,
     pub progress: f32,
     pub download_speed: i64,
+    #[serde(default)]
     pub upload_speed: i64,
     pub eta: i32,
+    #[serde(default)]
     pub torrent_file: bool,
     pub expires_at: Option<String>,
     pub download_present: bool,
     pub download_finished: bool,
     pub error: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_file_list")]
     pub files: Vec<WebDownloadFile>,
+    #[serde(default)]
     pub inactive_check: i32,
+    #[serde(default)]
     pub availability: f32,
 }
 
@@ -274,6 +288,7 @@ pub struct UsenetDownload {
     pub download_finished: bool,
     pub cached: bool,
     pub cached_at: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_file_list")]
     pub files: Vec<UsenetFile>,
 }
 
@@ -655,5 +670,30 @@ impl Default for ApiConfig {
             api_key: String::new(),
             timeout: 30,
         }
+    }
+}
+
+
+#[cfg(test)]
+mod download_response_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn live_web_download_shape_accepts_optional_server_and_preserves_source() {
+        let response: ApiResponse<Vec<WebDownload>> = serde_json::from_value(json!({
+            "success": true, "detail": "fixture", "data": [{
+                "id": 11, "hash": "", "name": "Web fixture", "auth_id": "fixture",
+                "server": null, "size": 0, "active": false,
+                "created_at": "2025-01-01T00:00:00Z", "updated_at": "2025-01-01T00:00:00Z",
+                "download_state": "failed", "progress": 0, "download_speed": 0, "eta": -1,
+                "download_present": false, "download_finished": false, "files": null,
+                "original_url": "https://example.test/video",
+            }]
+        })).unwrap();
+        let download = response.data.unwrap().pop().unwrap();
+        assert_eq!(download.server, None);
+        assert!(download.files.is_empty());
+        assert_eq!(download.original_url.as_deref(), Some("https://example.test/video"));
     }
 }

@@ -52,7 +52,7 @@ cargo leptos build --release
 - Search (IMDB and text) with add-to-library
 - Streaming player
 - Cloud upload to Google Drive, Dropbox, and OneDrive
-- Automation rules for scheduled torrent management
+- Automation rules for scheduled torrent management and Usenet cleanup
 - Docker support
 - Status polling while the dashboard tab is visible
 
@@ -64,11 +64,11 @@ Shipped in the UI:
 
 - User profile (`/user/me`)
 - Torrent / webdl / usenet create, list, control, download links
-- Queued download listing
+- Queued download listing, start, and delete
 - Search API (torrents and usenet)
 - Stream create + playback
 - Cloud upload (Google Drive, Dropbox, OneDrive)
-- Server-side automation against torrent control
+- Server-side automation for torrent control and Usenet deletion
 
 ## Tech Stack
 
@@ -80,13 +80,14 @@ Shipped in the UI:
 
 ## Automation Rules
 
-Schedule automated actions on torrents based on conditions.
+Schedule automated actions on torrents or clean up Usenet downloads. A download must match every condition in its rule.
 
 ### Features
 
 - Multiple conditions (seeding time, ratio, stalled time, file size, progress, etc.)
-- Cron triggers (six fields starting with seconds; day of week 1 is Sunday, 7 is Saturday; at least 30 minutes between runs) or interval triggers (30 minutes or more)
-- Actions: stop seeding, delete, stop, resume, restart, reannounce, force start
+- Cron triggers (six fields starting with seconds; day of week 1 is Sunday, 7 is Saturday; at least 30 minutes between runs) or interval triggers (30 minutes or more, counted from the last run)
+- Torrent actions: stop seeding, delete, stop, resume, restart, reannounce, force start
+- To remove Usenet downloads, select **Delete Usenet download** and choose a condition such as **Age** or **Inactive**.
 - Execution logs with success/failure status
 - Force run on demand
 - Bulk rule management

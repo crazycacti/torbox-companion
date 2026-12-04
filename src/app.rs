@@ -24,7 +24,7 @@ fn rybbit_analytics_scripts() -> impl IntoView {
     let src_json = serde_json::to_string(&script_src).unwrap_or_default();
     let id_json = serde_json::to_string(site_id).unwrap_or_default();
     let boot = format!(
-        "(function(){{try{{if(window.location.pathname===\"/stream\")return;window.__TBC_RYBBIT__=1;var el=document.createElement(\"script\");el.src={src_json};el.defer=true;el.setAttribute(\"data-site-id\",{id_json});document.head.appendChild(el);}}catch(e){{}}}})();",
+        "(function(){{try{{if([\"/stream\",\"/stream/\"].includes(window.location.pathname))return;window.__TBC_RYBBIT__=1;var el=document.createElement(\"script\");el.src={src_json};el.defer=true;el.setAttribute(\"data-site-id\",{id_json});document.head.appendChild(el);}}catch(e){{}}}})();",
         src_json = src_json,
         id_json = id_json,
     );
@@ -43,6 +43,7 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
         <html lang="en">
             <head>
                 <meta charset="utf-8"/>
+                <meta name="referrer" content="no-referrer"/>
                 <meta name="viewport" content="width=device-width, initial-scale=1"/>
                 
                 <meta name="description" content="Alternative TorBox UI for downloads, streaming, search, and automation rules."/>
@@ -112,6 +113,7 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
                 
                 <AutoReload options=options.clone() />
                 <HydrationScripts options/>
+                <script src="/select-control.js" defer></script>
                 <MetaTags/>
                 {#[cfg(feature = "ssr")]
                 { rybbit_analytics_scripts() }}

@@ -109,6 +109,7 @@ pub fn AutomationsTab() -> impl IntoView {
     let confirmation_state = use_confirmation();
     let rule_limit = RwSignal::new(None::<RuleLimitInfo>);
     let selected_rules = RwSignal::new(std::collections::HashSet::<i64>::new());
+    let run_feedback = RwSignal::new(None::<(bool, String)>);
     let running_rules = RwSignal::new(std::collections::HashSet::<i64>::new());
     let expanded_items = RwSignal::new(std::collections::HashSet::<i64>::new());
 
@@ -280,202 +281,48 @@ pub fn AutomationsTab() -> impl IntoView {
         }
     });
 
-    let toggle_rule = move |rule_id: i64, current_enabled: bool, rule_clone: AutomationRule| {
+    let toggle_rule = move |rule_id: i64, current_enabled: bool, rule: AutomationRule| {
         #[cfg(feature = "hydrate")]
-        {
-            spawn_local(async move {
-                if let Some(window) = web_sys::window() {
-                    if let Ok(Some(storage)) = window.local_storage() {
-                        if let Ok(Some(api_key)) = storage.get_item("api_key") {
-                            if !api_key.is_empty() {
-                                let url = format!("/api/automation/rules/{}", rule_id);
-                                let headers = web_sys::Headers::new().unwrap();
-                                headers.set("Authorization", &format!("Bearer {}", api_key)).unwrap();
-                                headers.set("Content-Type", "application/json").unwrap();
-
-                                let request_body = serde_json::json!({
-                                    "name": rule_clone.name,
-                                    "enabled": !current_enabled,
-                                    "trigger_config": rule_clone.trigger_config,
-                                    "conditions": rule_clone.conditions,
-                                    "action_config": rule_clone.action_config
-                                });
-                                let body_str = serde_json::to_string(&request_body).unwrap();
-                                let body_js = wasm_bindgen::JsValue::from_str(&body_str);
-
-                                let init = {
-                                    let mut i = web_sys::RequestInit::new();
-                                    i.set_method("PUT");
-                                    i.set_headers(&headers);
-                                    i.set_body(&body_js);
-                                    i
-                                };
-
-                                let promise = window.fetch_with_str_and_init(&url, &init);
-                                let future = wasm_bindgen_futures::JsFuture::from(promise);
-
-                                if let Ok(response) = future.await {
-                                    let resp: web_sys::Response = response.dyn_into().unwrap();
-                                if resp.status() == 200 {
-                                    fetch_rules();
-                                    fetch_rule_limit();
-                                } else {
-                                        let text_promise = resp.text().unwrap();
-                                        let text_future = wasm_bindgen_futures::JsFuture::from(text_promise);
-                                        if let Ok(text_value) = text_future.await {
-                                            if let Some(text) = text_value.as_string() {
-                                                error.set(Some(format!("Failed to toggle rule: {}", text)));
-                                            } else {
-                                                error.set(Some(format!("Failed to toggle rule: {}", resp.status())));
-                                            }
-                                        } else {
-                                            error.set(Some(format!("Failed to toggle rule: {}", resp.status())));
-                                        }
-                                    }
-                                } else {
-                                    error.set(Some("Network request failed".to_string()));
-                                }
-                            }
-                        }
-                    }
+        spawn_local(async move {
+            let url = format!("/api/automation/rules/{rule_id}");
+            let body = serde_json::json!({
+                "name": rule.name,
+                "enabled": !current_enabled,
+                "trigger_config": rule.trigger_config,
+                "conditions": rule.conditions,
+                "action_config": rule.action_config,
+            }).to_string();
+            match automation_response::<AutomationRule>(&url, "PUT", Some(body)).await {
+                Ok(response) => {
+                    fetch_rules();
+                    fetch_rule_limit();
+                    error.set(response.error);
                 }
-            });
-        }
+                Err(message) => error.set(Some(message)),
+            }
+        });
     };
 
     let delete_rule = move |rule_id: i64| {
         #[cfg(feature = "hydrate")]
-        {
-            spawn_local(async move {
-                if let Some(window) = web_sys::window() {
-                    if let Ok(Some(storage)) = window.local_storage() {
-                        if let Ok(Some(api_key)) = storage.get_item("api_key") {
-                            if !api_key.is_empty() {
-                                let url = format!("/api/automation/rules/{}", rule_id);
-                                let headers = web_sys::Headers::new().unwrap();
-                                headers.set("Authorization", &format!("Bearer {}", api_key)).unwrap();
-                                
-                                let init = {
-                                    let mut i = web_sys::RequestInit::new();
-                                    i.set_method("DELETE");
-                                    i.set_headers(&headers);
-                                    i
-                                };
-                                
-                                let promise = window.fetch_with_str_and_init(&url, &init);
-                                let future = wasm_bindgen_futures::JsFuture::from(promise);
-                                
-                                if let Ok(response) = future.await {
-                                    let resp: web_sys::Response = response.dyn_into().unwrap();
-                                    if resp.status() == 200 || resp.status() == 204 {
-                                        selected_rules.update(|set| {
-                                            set.remove(&rule_id);
-                                        });
-                                        fetch_rules();
-                                        fetch_rule_limit();
-                                    } else {
-                                        error.set(Some(format!("Failed to delete rule: {}", resp.status())));
-                                    }
-                                }
-                            }
-                        }
-                    }
+        spawn_local(async move {
+            let url = format!("/api/automation/rules/{rule_id}");
+            match automation_response::<()>(&url, "DELETE", None).await {
+                Ok(response) => {
+                    selected_rules.update(|set| { set.remove(&rule_id); });
+                    fetch_rules();
+                    fetch_rule_limit();
+                    error.set(response.error);
                 }
-            });
-        }
+                Err(message) => error.set(Some(message)),
+            }
+        });
     };
 
-    let create_preset_rule = move |preset_name: String, trigger_minutes: u32, condition_type_val: String, condition_op: String, condition_val: f64, action_type_val: String| {
-        #[cfg(feature = "hydrate")]
-        {
-            loading.set(true);
-            error.set(None);
-            spawn_local(async move {
-                if let Some(window) = web_sys::window() {
-                    if let Ok(Some(storage)) = window.local_storage() {
-                        if let Ok(Some(api_key)) = storage.get_item("api_key") {
-                            if !api_key.is_empty() {
-                                let trigger_config = serde_json::json!({
-                                    "Interval": {
-                                        "minutes": trigger_minutes
-                                    }
-                                });
-
-                                let conditions = vec![serde_json::json!({
-                                    "type": condition_type_val,
-                                    "operator": condition_op,
-                                    "value": condition_val
-                                })];
-
-                                let action_config = serde_json::json!({
-                                    "action_type": action_type_val,
-                                    "params": serde_json::Value::Null
-                                });
-
-                                let request = CreateRuleRequest {
-                                    name: preset_name.clone(),
-                                    enabled: Some(true),
-                                    trigger_config,
-                                    conditions,
-                                    action_config,
-                                };
-
-                                let url = "/api/automation/rules";
-                                let headers = web_sys::Headers::new().unwrap();
-                                headers.set("Authorization", &format!("Bearer {}", api_key)).unwrap();
-                                headers.set("Content-Type", "application/json").unwrap();
-
-                                let body = serde_json::to_string(&request).unwrap();
-                                let body_js = wasm_bindgen::JsValue::from_str(&body);
-
-                                let init = {
-                                    let mut i = web_sys::RequestInit::new();
-                                    i.set_method("POST");
-                                    i.set_headers(&headers);
-                                    i.set_body(&body_js);
-                                    i
-                                };
-
-                                let promise = window.fetch_with_str_and_init(&url, &init);
-                                let future = wasm_bindgen_futures::JsFuture::from(promise);
-
-                                if let Ok(response) = future.await {
-                                    let resp: web_sys::Response = response.dyn_into().unwrap();
-                                    if resp.status() == 200 || resp.status() == 201 {
-                                        fetch_rules();
-                                        fetch_rule_limit();
-                                    } else {
-                                        let text_promise = resp.text().unwrap();
-                                        let text_future = wasm_bindgen_futures::JsFuture::from(text_promise);
-                                        if let Ok(text_value) = text_future.await {
-                                            if let Some(text) = text_value.as_string() {
-                                                if let Ok(api_response) = serde_json::from_str::<ApiResponse<serde_json::Value>>(&text) {
-                                                    if let Some(err_msg) = api_response.error {
-                                                        error.set(Some(err_msg));
-                                                    } else {
-                                                        error.set(Some(format!("Failed to create rule: {}", text)));
-                                                    }
-                                                } else {
-                                                    error.set(Some(format!("Failed to create rule: {}", text)));
-                                                }
-                                            } else {
-                                                error.set(Some(format!("Failed to create rule: {}", resp.status())));
-                                            }
-                                        } else {
-                                            error.set(Some(format!("Failed to create rule: {}", resp.status())));
-                                        }
-                                        fetch_rule_limit();
-                                    }
-                                } else {
-                                    error.set(Some("Network request failed".to_string()));
-                                }
-                            }
-                        }
-                    }
-                }
-                loading.set(false);
-            });
-        }
+    let open_preset = move |name, minutes, condition, operator, value, action| {
+        editing_rule_id.set(None);
+        preset_data.set(Some((name, minutes, condition, operator, value, action)));
+        show_create_modal.set(true);
     };
 
     view! {
@@ -541,13 +388,13 @@ pub fn AutomationsTab() -> impl IntoView {
                             "Quick Start Presets"
                         </h3>
                         <p class="text-sm mb-4" style="color: var(--text-secondary); line-height: 1.5;">
-                            "Click a preset to quickly create a common automation rule:"
+                            "Choose a preset to review and save its rule."
                         </p>
                         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                             <button
                                 class="p-4 rounded-lg border text-left transition-colors hover:opacity-90 w-full"
                                 style="background-color: var(--bg-secondary); border-color: var(--border-secondary); color: var(--text-primary); display: flex; flex-direction: column; align-items: flex-start;"
-                                on:click=move |_| create_preset_rule("Delete Inactive Torrents".to_string(), 30, "Inactive".to_string(), "GreaterThan".to_string(), 0.0, "Delete".to_string())
+                                on:click=move |_| open_preset("Delete Inactive Torrents".to_string(), 30, "Inactive".to_string(), "GreaterThan".to_string(), 0.0, "Delete".to_string())
                             >
                                 <div class="font-semibold mb-1.5" style="line-height: 1.5;">"Delete Inactive"</div>
                                 <div class="text-xs" style="color: var(--text-secondary); line-height: 1.5;">
@@ -557,7 +404,7 @@ pub fn AutomationsTab() -> impl IntoView {
                             <button
                                 class="p-4 rounded-lg border text-left transition-colors hover:opacity-90 w-full"
                                 style="background-color: var(--bg-secondary); border-color: var(--border-secondary); color: var(--text-primary); display: flex; flex-direction: column; align-items: flex-start;"
-                                on:click=move |_| create_preset_rule("Delete Stalled Torrents".to_string(), 30, "StalledTime".to_string(), "GreaterThan".to_string(), 1.0, "Delete".to_string())
+                                on:click=move |_| open_preset("Delete Stalled Torrents".to_string(), 30, "StalledTime".to_string(), "GreaterThan".to_string(), 1.0, "Delete".to_string())
                             >
                                 <div class="font-semibold mb-1.5" style="line-height: 1.5;">"Delete Stalled"</div>
                                 <div class="text-xs" style="color: var(--text-secondary); line-height: 1.5;">
@@ -567,9 +414,9 @@ pub fn AutomationsTab() -> impl IntoView {
                             <button
                                 class="p-4 rounded-lg border text-left transition-colors hover:opacity-90 w-full"
                                 style="background-color: var(--bg-secondary); border-color: var(--border-secondary); color: var(--text-primary); display: flex; flex-direction: column; align-items: flex-start;"
-                                on:click=move |_| create_preset_rule("Stop Seeding Low Ratio".to_string(), 30, "SeedingRatio".to_string(), "GreaterThan".to_string(), 1.0, "StopSeeding".to_string())
+                                on:click=move |_| open_preset("Stop Seeding After Ratio Target".to_string(), 30, "SeedingRatio".to_string(), "GreaterThan".to_string(), 1.0, "StopSeeding".to_string())
                             >
-                                <div class="font-semibold mb-1.5" style="line-height: 1.5;">"Stop Low Ratio"</div>
+                                <div class="font-semibold mb-1.5" style="line-height: 1.5;">"Stop at Ratio Target"</div>
                                 <div class="text-xs" style="color: var(--text-secondary); line-height: 1.5;">
                                     "Stops seeding when ratio > 1.0"
                                 </div>
@@ -577,7 +424,7 @@ pub fn AutomationsTab() -> impl IntoView {
                             <button
                                 class="p-4 rounded-lg border text-left transition-colors hover:opacity-90 w-full"
                                 style="background-color: var(--bg-secondary); border-color: var(--border-secondary); color: var(--text-primary); display: flex; flex-direction: column; align-items: flex-start;"
-                                on:click=move |_| create_preset_rule("Stop After Seeding Time".to_string(), 60, "SeedingTime".to_string(), "GreaterThan".to_string(), 48.0, "StopSeeding".to_string())
+                                on:click=move |_| open_preset("Stop After Seeding Time".to_string(), 60, "SeedingTime".to_string(), "GreaterThan".to_string(), 48.0, "StopSeeding".to_string())
                             >
                                 <div class="font-semibold mb-1.5" style="line-height: 1.5;">"Stop After 48h"</div>
                                 <div class="text-xs" style="color: var(--text-secondary); line-height: 1.5;">
@@ -587,7 +434,7 @@ pub fn AutomationsTab() -> impl IntoView {
                             <button
                                 class="p-4 rounded-lg border text-left transition-colors hover:opacity-90 w-full"
                                 style="background-color: var(--bg-secondary); border-color: var(--border-secondary); color: var(--text-primary); display: flex; flex-direction: column; align-items: flex-start;"
-                                on:click=move |_| create_preset_rule("Delete Old Torrents".to_string(), 60, "Age".to_string(), "GreaterThan".to_string(), 720.0, "Delete".to_string())
+                                on:click=move |_| open_preset("Delete Old Torrents".to_string(), 60, "Age".to_string(), "GreaterThan".to_string(), 720.0, "Delete".to_string())
                             >
                                 <div class="font-semibold mb-1.5" style="line-height: 1.5;">"Delete Old (30 days)"</div>
                                 <div class="text-xs" style="color: var(--text-secondary); line-height: 1.5;">
@@ -597,7 +444,7 @@ pub fn AutomationsTab() -> impl IntoView {
                             <button
                                 class="p-4 rounded-lg border text-left transition-colors hover:opacity-90 w-full"
                                 style="background-color: var(--bg-secondary); border-color: var(--border-secondary); color: var(--text-primary); display: flex; flex-direction: column; align-items: flex-start;"
-                                on:click=move |_| create_preset_rule("Delete Completed".to_string(), 60, "DownloadFinished".to_string(), "Equal".to_string(), 1.0, "Delete".to_string())
+                                on:click=move |_| open_preset("Delete Completed".to_string(), 60, "DownloadFinished".to_string(), "Equal".to_string(), 1.0, "Delete".to_string())
                             >
                                 <div class="font-semibold mb-1.5" style="line-height: 1.5;">"Delete Completed"</div>
                                 <div class="text-xs" style="color: var(--text-secondary); line-height: 1.5;">
@@ -608,6 +455,18 @@ pub fn AutomationsTab() -> impl IntoView {
                     </div>
                 </Show>
                 
+                <Show when=move || run_feedback.with(Option::is_some)>
+                    <div role="status" class="mb-4 p-4 rounded-lg" style=move || {
+                        if run_feedback.with(|feedback| feedback.as_ref().is_some_and(|(success, _)| *success)) {
+                            "background: var(--bg-tertiary); color: var(--success);"
+                        } else {
+                            "background: var(--bg-tertiary); color: var(--error);"
+                        }
+                    }>
+                        {move || run_feedback.with(|feedback| feedback.as_ref().map(|(_, message)| message.clone()).unwrap_or_default())}
+                    </div>
+                </Show>
+
                 <Show when=move || error.get().is_some()>
                     <div class="mb-4 p-4 rounded-lg" style="background-color: var(--bg-error); color: var(--text-error); line-height: 1.5;">
                         {move || error.get().unwrap_or_default()}
@@ -718,6 +577,7 @@ pub fn AutomationsTab() -> impl IntoView {
                                                                                                     selected_rules.set(std::collections::HashSet::new());
                                                                                                     fetch_rules();
                                                                                                     fetch_rule_limit();
+                                                                                                    error.set(api_response.error);
                                                                                                 } else {
                                                                                                     error.set(Some(api_response.error.unwrap_or_else(|| "Failed to delete rules".to_string())));
                                                                                                 }
@@ -976,7 +836,7 @@ pub fn AutomationsTab() -> impl IntoView {
                                                                     </button>
                                                                     <Show when=move || is_expanded()>
                                                                         <div class="mt-2 p-2 rounded border" style="background-color: var(--bg-tertiary); border-color: var(--border-secondary);">
-                                                                            <div class="space-y-1 max-h-64 overflow-y-auto">
+                                                                            <div class="automation-run-items space-y-1" role="region" aria-label="Processed downloads" tabindex="0">
                                                                                 <For
                                                                                     each=move || {
                                                                                         if let Some((_, _, _, _, Some(items), _)) = last_result() {
@@ -1039,15 +899,18 @@ pub fn AutomationsTab() -> impl IntoView {
                                                                 <input
                                                                     type="checkbox"
                                                                     role="switch"
+                                                                    aria-label="Enable rule"
                                                                     prop:checked=rule_enabled
-                                                                    on:change=move |_| {
+                                                                    on:click=move |event| {
+                                                                        event.prevent_default();
                                                                         if let Some(id) = rule_id {
                                                                             toggle_rule(id, rule_for_switch.enabled, rule_for_switch.clone());
                                                                         }
                                                                     }
                                                                 />
-                                                                <span class="switch-track" aria-hidden="true"></span>
-                                                                <span class="switch-thumb" aria-hidden="true"></span>
+                                                                <span class="switch-track" aria-hidden="true">
+                                                                    <span class="switch-thumb"></span>
+                                                                </span>
                                                             </label>
                                                         </div>
                                                     }
@@ -1075,153 +938,33 @@ pub fn AutomationsTab() -> impl IntoView {
                                                         }
                                                     }
                                                     on:click=move |_| {
+                                                        #[cfg(feature = "hydrate")]
                                                         if let Some(id) = rule_id {
-                                                            let rule_id_clone = id;
-                                                            let running_rules_clone = running_rules.clone();
-                                                            let error_clone = error.clone();
-                                                            let rules_clone = rules.clone();
-                                                            let loading_clone = loading.clone();
-                                                            let rule_limit_clone = rule_limit.clone();
-                                                            #[cfg(feature = "hydrate")]
-                                                            {
-                                                                running_rules_clone.update(|set| {
-                                                                    set.insert(rule_id_clone);
-                                                                });
-                                                                spawn_local(async move {
-                                                                    if let Some(window) = web_sys::window() {
-                                                                        if let Ok(Some(storage)) = window.local_storage() {
-                                                                            if let Ok(Some(api_key)) = storage.get_item("api_key") {
-                                                                                if !api_key.is_empty() {
-                                                                                    let url = format!("/api/automation/rules/{}/run", rule_id_clone);
-                                                                                    let headers = web_sys::Headers::new().unwrap();
-                                                                                    headers.set("Authorization", &format!("Bearer {}", api_key)).unwrap();
-                                                                                    headers.set("Content-Type", "application/json").unwrap();
-
-                                                                                    let init = {
-                                                                                        let mut i = web_sys::RequestInit::new();
-                                                                                        i.set_method("POST");
-                                                                                        i.set_headers(&headers);
-                                                                                        i
-                                                                                    };
-
-                                                                                    let promise = window.fetch_with_str_and_init(&url, &init);
-                                                                                    let future = wasm_bindgen_futures::JsFuture::from(promise);
-
-                                                                                    if let Ok(response) = future.await {
-                                                                                        let resp: web_sys::Response = response.dyn_into().unwrap();
-                                                                                        let text_promise = resp.text().unwrap();
-                                                                                        let text_future = wasm_bindgen_futures::JsFuture::from(text_promise);
-                                                                                        if let Ok(text_value) = text_future.await {
-                                                                                            if let Some(text) = text_value.as_string() {
-                                                                                                if resp.status() == 200 {
-                                                                                                    if let Ok(result) = serde_json::from_str::<serde_json::Value>(&text) {
-                                                                                                        if let Some(data) = result.get("data") {
-                                                                                                            if let Some(items_processed) = data.get("items_processed") {
-                                                                                                                let items_count = items_processed.as_i64().unwrap_or(0);
-                                                                                                                let total_items = data.get("total_items").and_then(|v| v.as_i64()).unwrap_or(items_count);
-                                                                                                                let partial = data.get("partial").and_then(|v| v.as_bool()).unwrap_or(false);
-                                                                                                                if let Some(success) = data.get("success") {
-                                                                                                                    if success.as_bool().unwrap_or(false) && !partial {
-                                                                                                                        if total_items > 0 {
-                                                                                                                            error_clone.set(Some(format!("Rule executed successfully: {}/{} items processed", items_count, total_items)));
-                                                                                                                        } else {
-                                                                                                                            error_clone.set(Some("Rule executed: No items matched conditions".to_string()));
-                                                                                                                        }
-                                                                                                                    } else if partial {
-                                                                                                                        error_clone.set(Some(format!("Rule partially completed: {}/{} items processed", items_count, total_items)));
-                                                                                                                    } else {
-                                                                                                                        if let Some(err_msg) = data.get("error_message") {
-                                                                                                                            error_clone.set(Some(format!("Rule execution had errors: {}", err_msg.as_str().unwrap_or("Unknown error"))));
-                                                                                                                        } else {
-                                                                                                                            error_clone.set(Some("Rule execution failed".to_string()));
-                                                                                                                        }
-                                                                                                                    }
-                                                                                                                }
-                                                                                                            }
-                                                                                                        }
-                                                                                                    }
-                                                                                                    loading_clone.set(true);
-                                                                                                    error_clone.set(None);
-                                                                                                    let fetch_url = "/api/automation/rules";
-                                                                                                    let fetch_headers = web_sys::Headers::new().unwrap();
-                                                                                                    fetch_headers.set("Authorization", &format!("Bearer {}", api_key)).unwrap();
-                                                                                                    let fetch_init = {
-                                                                                                        let mut i = web_sys::RequestInit::new();
-                                                                                                        i.set_method("GET");
-                                                                                                        i.set_headers(&fetch_headers);
-                                                                                                        i
-                                                                                                    };
-                                                                                                    let fetch_promise = window.fetch_with_str_and_init(fetch_url, &fetch_init);
-                                                                                                    let fetch_future = wasm_bindgen_futures::JsFuture::from(fetch_promise);
-                                                                                                    if let Ok(fetch_response) = fetch_future.await {
-                                                                                                        let fetch_resp: web_sys::Response = fetch_response.dyn_into().unwrap();
-                                                                                                        if fetch_resp.status() == 200 {
-                                                                                                            let fetch_text_promise = fetch_resp.text().unwrap();
-                                                                                                            let fetch_text_future = wasm_bindgen_futures::JsFuture::from(fetch_text_promise);
-                                                                                                            if let Ok(fetch_text_value) = fetch_text_future.await {
-                                                                                                                if let Some(fetch_text) = fetch_text_value.as_string() {
-                                                                                                                    if let Ok(fetch_api_response) = serde_json::from_str::<ApiResponse<Vec<AutomationRule>>>(&fetch_text) {
-                                                                                                                        if let Some(fetch_data) = fetch_api_response.data {
-                                                                                                                            rules_clone.set(fetch_data);
-                                                                                                                        }
-                                                                                                                    }
-                                                                                                                }
-                                                                                                            }
-                                                                                                        }
-                                                                                                    }
-                                                                                                    let limit_url = "/api/automation/rules/limit";
-                                                                                                    let limit_headers = web_sys::Headers::new().unwrap();
-                                                                                                    limit_headers.set("Authorization", &format!("Bearer {}", api_key)).unwrap();
-                                                                                                    let limit_init = {
-                                                                                                        let mut i = web_sys::RequestInit::new();
-                                                                                                        i.set_method("GET");
-                                                                                                        i.set_headers(&limit_headers);
-                                                                                                        i
-                                                                                                    };
-                                                                                                    let limit_promise = window.fetch_with_str_and_init(limit_url, &limit_init);
-                                                                                                    let limit_future = wasm_bindgen_futures::JsFuture::from(limit_promise);
-                                                                                                    if let Ok(limit_response) = limit_future.await {
-                                                                                                        let limit_resp: web_sys::Response = limit_response.dyn_into().unwrap();
-                                                                                                        if limit_resp.status() == 200 {
-                                                                                                            let limit_text_promise = limit_resp.text().unwrap();
-                                                                                                            let limit_text_future = wasm_bindgen_futures::JsFuture::from(limit_text_promise);
-                                                                                                            if let Ok(limit_text_value) = limit_text_future.await {
-                                                                                                                if let Some(limit_text) = limit_text_value.as_string() {
-                                                                                                                    if let Ok(limit_api_response) = serde_json::from_str::<ApiResponse<RuleLimitInfo>>(&limit_text) {
-                                                                                                                        if let Some(limit_data) = limit_api_response.data {
-                                                                                                                            rule_limit_clone.set(Some(limit_data));
-                                                                                                                        }
-                                                                                                                    }
-                                                                                                                }
-                                                                                                            }
-                                                                                                        }
-                                                                                                    }
-                                                                                                    loading_clone.set(false);
-                                                                                                } else {
-                                                                                                    error_clone.set(Some(format!("Failed to run rule: {}", resp.status())));
-                                                                                                }
-                                                                                            }
-                                                                                        }
-                                                                                    } else {
-                                                                                        error_clone.set(Some("Network request failed".to_string()));
-                                                                                    }
-                                                                                } else {
-                                                                                    error_clone.set(Some("No API key found".to_string()));
-                                                                                }
-                                                                            } else {
-                                                                                error_clone.set(Some("No API key found".to_string()));
-                                                                            }
-                                                                        } else {
-                                                                            error_clone.set(Some("Storage not available".to_string()));
-                                                                        }
-                                                                    } else {
-                                                                        error_clone.set(Some("Window not available".to_string()));
-                                                                    }
-                                                                    running_rules_clone.update(|set| {
-                                                                        set.remove(&rule_id_clone);
-                                                                    });
-                                                                });
+                                                            if !running_rules.try_update(|rules| rules.insert(id)).unwrap_or(false) {
+                                                                return;
                                                             }
+                                                            run_feedback.set(None);
+                                                            spawn_local(async move {
+                                                                let result = automation_request::<RuleRunResult>(
+                                                                    &format!("/api/automation/rules/{id}/run"), "POST", None
+                                                                ).await;
+                                                                let feedback = match result {
+                                                                    Ok(result) if result.success && result.total_items == 0 =>
+                                                                        (true, "No downloads matched the rule.".to_owned()),
+                                                                    Ok(result) if result.success =>
+                                                                        (true, format!("Processed {} matching downloads.", result.items_processed)),
+                                                                    Ok(result) =>
+                                                                        (false, result.error_message.unwrap_or_else(|| "Rule execution failed.".to_owned())),
+                                                                    Err(error) => (false, error),
+                                                                };
+                                                                run_feedback.try_set(Some(feedback));
+                                                                if let Ok(logs) = automation_request::<Vec<ExecutionLog>>(
+                                                                    &format!("/api/automation/rules/{id}/logs"), "GET", None,
+                                                                ).await {
+                                                                    rule_logs.try_update(|rule_logs| { rule_logs.insert(id, logs); });
+                                                                }
+                                                                running_rules.try_update(|rules| rules.remove(&id));
+                                                            });
                                                         }
                                                     }
                                                 >
@@ -1286,12 +1029,13 @@ pub fn AutomationsTab() -> impl IntoView {
                     editing_rule_id=editing_rule_id
                     rules=rules
                     preset_data=preset_data
-                    on_save=move || {
+                    on_save=move |warning| {
                         show_create_modal.set(false);
                         editing_rule_id.set(None);
                         preset_data.set(None);
                         fetch_rules();
                         fetch_rule_limit();
+                        error.set(warning);
                     }
                 />
             </div>
@@ -1305,24 +1049,30 @@ fn RuleModal(
     editing_rule_id: RwSignal<Option<i64>>,
     rules: RwSignal<Vec<AutomationRule>>,
     preset_data: RwSignal<Option<(String, u32, String, String, f64, String)>>,
-    on_save: impl Fn() + 'static + Send + Sync,
+    on_save: impl Fn(Option<String>) + 'static + Send + Sync,
 ) -> impl IntoView {
     let rule_name = RwSignal::new(String::new());
     let rule_enabled = RwSignal::new(true);
     let trigger_type = RwSignal::new("interval".to_string());
-    let cron_expression = RwSignal::new("0 * * * *".to_string());
-    let interval_minutes = RwSignal::new(60u32);
-    let condition_type = RwSignal::new("SeedingTime".to_string());
-    let condition_operator = RwSignal::new("GreaterThan".to_string());
-    let condition_value = RwSignal::new(24.0f64);
+    let cron_expression = RwSignal::new("0 0 * * * *".to_string());
+    let interval_minutes = RwSignal::new("60".to_owned());
+    let conditions = RwSignal::new(Vec::<(usize, ConditionDraft)>::new());
+    let next_condition_id = RwSignal::new(0usize);
+    let add_condition = move |draft| {
+        let id = next_condition_id.get_untracked();
+        next_condition_id.set(id + 1);
+        conditions.update(|rows| rows.push((id, draft)));
+    };
     let action_type = RwSignal::new("StopSeeding".to_string());
+    let usenet = Signal::derive(move || action_type.get() == "DeleteUsenet");
     let saving = RwSignal::new(false);
     let save_error = RwSignal::new(None::<String>);
 
     Effect::new(move |_| {
         if show.get() {
-            if let Some(rule_id) = editing_rule_id.get() {
-                if let Some(rule) = rules.get().iter().find(|r| r.id == Some(rule_id)) {
+            conditions.set(Vec::new());
+            if let Some(rule_id) = editing_rule_id.get_untracked() {
+                if let Some(rule) = rules.get_untracked().iter().find(|r| r.id == Some(rule_id)) {
                     rule_name.set(rule.name.clone());
                     rule_enabled.set(rule.enabled);
                     
@@ -1335,95 +1085,105 @@ fn RuleModal(
                         } else if trigger.contains_key("Interval") {
                             trigger_type.set("interval".to_string());
                             if let Some(mins) = trigger.get("Interval").and_then(|v| v.get("minutes")).and_then(|v| v.as_u64()) {
-                                interval_minutes.set(mins as u32);
+                                interval_minutes.set(mins.to_string());
                             }
                         }
                     }
                     
-                    if let Some(condition) = rule.conditions.first().and_then(|c| serde_json::from_value::<serde_json::Map<String, serde_json::Value>>(c.clone()).ok()) {
-                        if let Some(ct) = condition.get("type").and_then(|v| v.as_str()) {
-                            condition_type.set(ct.to_string());
-                        }
-                        if let Some(op) = condition.get("operator").and_then(|v| v.as_str()) {
-                            condition_operator.set(op.to_string());
-                        }
-                        if let Some(val) = condition.get("value").and_then(|v| v.as_f64()) {
-                            condition_value.set(val);
-                        }
+                    for condition in &rule.conditions {
+                        add_condition(ConditionDraft {
+                            kind: condition["type"].as_str().unwrap_or_default().to_owned(),
+                            operator: condition["operator"].as_str().unwrap_or_default().to_owned(),
+                            value: condition["value"].as_f64().map(|value| value.to_string()).unwrap_or_default(),
+                        });
                     }
-                    
+
                     if let Ok(action) = serde_json::from_value::<serde_json::Map<String, serde_json::Value>>(rule.action_config.clone()) {
                         if let Some(at) = action.get("action_type").and_then(|v| v.as_str()) {
                             action_type.set(at.to_string());
                         }
                     }
                 }
-            } else if let Some((name, minutes, cond_type, cond_op, cond_val, act_type)) = preset_data.get() {
+            } else if let Some((name, minutes, cond_type, cond_op, cond_val, act_type)) = preset_data.get_untracked() {
                 // Apply preset values
                 rule_name.set(name);
                 rule_enabled.set(true);
                 trigger_type.set("interval".to_string());
-                interval_minutes.set(minutes);
-                condition_type.set(cond_type);
-                condition_operator.set(cond_op);
-                condition_value.set(cond_val);
+                interval_minutes.set(minutes.to_string());
+                add_condition(ConditionDraft {
+                    kind: cond_type,
+                    operator: cond_op,
+                    value: cond_val.to_string(),
+                });
                 action_type.set(act_type);
                 preset_data.set(None); // Clear preset after applying
             } else {
                 rule_name.set(String::new());
                 rule_enabled.set(true);
                 trigger_type.set("interval".to_string());
-                cron_expression.set("0 * * * *".to_string());
-                interval_minutes.set(60);
-                condition_type.set("SeedingTime".to_string());
-                condition_operator.set("GreaterThan".to_string());
-                condition_value.set(24.0);
+                cron_expression.set("0 0 * * * *".to_string());
+                interval_minutes.set("60".to_owned());
+                add_condition(ConditionDraft::default());
                 action_type.set("StopSeeding".to_string());
+            }
+            if conditions.with_untracked(Vec::is_empty) {
+                add_condition(ConditionDraft::default());
             }
             save_error.set(None);
         }
     });
 
-    let on_save_arc = Arc::new(on_save);
-    let on_save_arc_clone = on_save_arc.clone();
-    let rule_name_save = rule_name.clone();
-    let rule_enabled_save = rule_enabled.clone();
-    let trigger_type_save = trigger_type.clone();
-    let cron_expression_save = cron_expression.clone();
-    let interval_minutes_save = interval_minutes.clone();
-    let condition_type_save = condition_type.clone();
-    let condition_operator_save = condition_operator.clone();
-    let condition_value_save = condition_value.clone();
-    let action_type_save = action_type.clone();
-    let editing_rule_id_save = editing_rule_id.clone();
-    let saving_save = saving.clone();
-    let save_error_save = save_error.clone();
+    let on_save = Arc::new(on_save);
+
+    let dialog = NodeRef::<leptos::html::Dialog>::new();
+    let form_body = NodeRef::<leptos::html::Div>::new();
+    #[cfg(feature = "hydrate")]
+    Effect::new(move |_| {
+        let is_open = show.get();
+        if let Some(dialog) = dialog.get() {
+            if is_open && !dialog.open() {
+                if let Some(body) = form_body.get_untracked() {
+                    body.set_scroll_top(0);
+                }
+                if let Err(error) = dialog.show_modal() {
+                    leptos::logging::error!("Could not open rule editor: {:?}", error);
+                    show.set(false);
+                }
+            } else if !is_open && dialog.open() {
+                dialog.close();
+            }
+        }
+    });
+
+    #[cfg(feature = "hydrate")]
+    Effect::new(move |_| {
+        if save_error.with(Option::is_some) {
+            if let Some(body) = form_body.get() {
+                body.set_scroll_top(0);
+            }
+        }
+    });
 
     view! {
-        <Show
-            when=move || show.get()
-        >
-            <div 
-                style="position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; width: 100vw !important; height: 100vh !important; background-color: rgba(0, 0, 0, 0.75) !important; backdrop-filter: blur(4px) !important; z-index: 2147483647 !important; display: flex !important; align-items: center !important; justify-content: center !important; padding: 0.5rem !important; overflow-y: auto !important; box-sizing: border-box !important;"
-                on:click=move |_| {
-                    if !saving.get() {
-                        show.set(false);
-                    }
+        <dialog
+            node_ref=dialog
+            class="automation-rule-dialog rounded-xl border shadow-2xl"
+            aria-labelledby="automation-rule-title"
+            on:cancel=move |event: leptos::ev::Event| {
+                event.prevent_default();
+                if !saving.get_untracked() {
+                    show.set(false);
                 }
-            >
-                <div 
-                    class="rounded-xl border shadow-2xl modal-content"
-                    style="background-color: var(--bg-card) !important; border-color: var(--border-secondary) !important; z-index: 2147483647 !important; position: relative !important; width: calc(100% - 1rem) !important; max-width: 48rem !important; max-height: calc(100vh - 1rem) !important; margin: auto !important; overflow: hidden !important; display: flex !important; flex-direction: column !important;"
-                    on:click=|ev| ev.stop_propagation()
-                >
+            }
+        >
                     <div class="flex-shrink-0 px-4 sm:px-6 pt-4 sm:pt-6 pb-3 sm:pb-4 border-b" style="border-color: var(--border-secondary);">
                         <div class="flex items-center justify-between">
                             <div>
-                                <h3 class="text-xl sm:text-2xl font-bold mb-1" style="color: var(--text-primary); line-height: 1.3;">
+                                <h3 id="automation-rule-title" class="text-xl sm:text-2xl font-bold mb-1" style="color: var(--text-primary); line-height: 1.3;">
                                     {move || if editing_rule_id.get().is_some() { "Edit Automation Rule" } else { "Create Automation Rule" }}
                                 </h3>
                                 <p class="text-xs sm:text-sm" style="color: var(--text-secondary); line-height: 1.5;">
-                                    {move || if editing_rule_id.get().is_some() { "Modify your automation rule settings" } else { "Set up a new automation to manage your torrents" }}
+
                                 </p>
                             </div>
                             <button
@@ -1441,9 +1201,15 @@ fn RuleModal(
                         </div>
                     </div>
 
-                    <div class="flex-1 overflow-y-auto px-4 sm:px-6 md:px-8 py-4 sm:py-6 md:py-8" style="min-height: 0 !important;">
+                    <div
+                        node_ref=form_body
+                        class="automation-rule-dialog__body px-4 sm:px-6 md:px-8 py-4 sm:py-6 md:py-8"
+                        role="region"
+                        aria-label="Rule settings"
+                        tabindex="0"
+                    >
                         <Show when=move || save_error.get().is_some()>
-                            <div class="mb-6 p-4 rounded-lg border" style="background-color: var(--bg-error); border-color: var(--border-error, #ef4444); color: var(--text-error); line-height: 1.5;">
+                            <div role="alert" class="mb-6 p-4 rounded-lg border" style="background-color: var(--bg-error); border-color: var(--border-error, #ef4444); color: var(--text-error); line-height: 1.5;">
                                 <div class="flex items-start">
                                     <span class="text-lg mr-2">"⚠"</span>
                                     <div class="flex-1">
@@ -1464,15 +1230,18 @@ fn RuleModal(
                                 </div>
                                 <div class="space-y-6">
                                     <div style="margin-bottom: 1.5rem;">
-                                        <label class="block text-sm font-semibold mb-3" style="color: var(--text-primary); line-height: 1.5;">
+                                        <label for="automation-rule-name" class="block text-sm font-semibold mb-3" style="color: var(--text-primary); line-height: 1.5;">
                                             "Rule Name"
                                         </label>
                                         <input
                                             type="text"
+                                            id="automation-rule-name"
+                                            autofocus
+                                            maxlength="200"
                                             placeholder="e.g., Stop seeding after 48h"
                                             class="w-full px-4 py-3 rounded-lg border transition-all focus:outline-none focus:ring-2"
                                             style="background-color: var(--bg-tertiary); border-color: var(--border-secondary); color: var(--text-primary); font-size: 0.9375rem; focus:border-color: var(--accent-primary); focus:ring-color: var(--accent-primary); focus:ring-width: 2px;"
-                                            value=move || rule_name.get()
+                                            prop:value=move || rule_name.get()
                                             on:input=move |ev| rule_name.set(event_target_value(&ev))
                                             disabled=move || saving.get()
                                         />
@@ -1483,24 +1252,27 @@ fn RuleModal(
 
                                     <div class="switch-row py-3 border-t" style="border-color: var(--border-secondary); margin-top: 1.5rem;">
                                         <div class="switch-row-label">
-                                            <span id="rule-enabled-label" class="text-sm font-medium" style="color: var(--text-primary);">
+                                            <label for="rule-enabled" class="text-sm font-medium" style="color: var(--text-primary);">
                                                 "Enable this rule"
-                                            </span>
-                                            <p class="switch-row-hint">
+                                            </label>
+                                            <p id="rule-enabled-hint" class="switch-row-hint">
                                                 "Run on schedule when active"
                                             </p>
                                         </div>
-                                        <label class="switch" aria-labelledby="rule-enabled-label" title="Enable this rule">
+                                        <label class="switch">
                                             <input
                                                 type="checkbox"
                                                 id="rule-enabled"
+                                                aria-label="Enable this rule"
                                                 role="switch"
+                                                aria-describedby="rule-enabled-hint"
                                                 prop:checked=move || rule_enabled.get()
                                                 on:change=move |ev| rule_enabled.set(event_target_checked(&ev))
                                                 disabled=move || saving.get()
                                             />
-                                            <span class="switch-track" aria-hidden="true"></span>
-                                            <span class="switch-thumb" aria-hidden="true"></span>
+                                            <span class="switch-track" aria-hidden="true">
+                                                <span class="switch-thumb"></span>
+                                            </span>
                                         </label>
                                     </div>
                                 </div>
@@ -1521,15 +1293,20 @@ fn RuleModal(
                                         <label class="block text-sm font-semibold mb-3" style="color: var(--text-primary); line-height: 1.5;">
                                             "Trigger Type"
                                         </label>
-                                        <select
-                                            class="w-full px-4 py-3 rounded-lg border transition-all"
-                                            style="background-color: var(--bg-tertiary); border-color: var(--border-secondary); color: var(--text-primary); font-size: 0.9375rem;"
-                                            on:change=move |ev| trigger_type.set(event_target_value(&ev))
-                                            disabled=move || saving.get()
-                                        >
-                                            <option value="interval" selected=move || trigger_type.get() == "interval">"Interval (minutes)"</option>
-                                            <option value="cron" selected=move || trigger_type.get() == "cron">"Cron Expression"</option>
-                                        </select>
+                                        <torbox-select>
+                                            <select
+                                                class="w-full px-4 py-3 rounded-lg border transition-all"
+                                                style="background-color: var(--bg-tertiary); border-color: var(--border-secondary); color: var(--text-primary); font-size: 0.9375rem;"
+                                                aria-label="Trigger type"
+                                                data-value=move || trigger_type.get()
+                                                prop:value=move || trigger_type.get()
+                                                on:change=move |ev| trigger_type.set(event_target_value(&ev))
+                                                disabled=move || saving.get()
+                                            >
+                                                <option value="interval" selected=move || trigger_type.get() == "interval">"Interval (minutes)"</option>
+                                                <option value="cron" selected=move || trigger_type.get() == "cron">"Cron Expression"</option>
+                                            </select>
+                                        </torbox-select>
                                     </div>
 
                                     <Show when=move || trigger_type.get() == "interval">
@@ -1542,12 +1319,8 @@ fn RuleModal(
                                                 min="30"
                                                 class="w-full px-4 py-3 rounded-lg border transition-all"
                                                 style="background-color: var(--bg-tertiary); border-color: var(--border-secondary); color: var(--text-primary); font-size: 0.9375rem;"
-                                                value=move || interval_minutes.get().to_string()
-                                                on:input=move |ev| {
-                                                    if let Ok(val) = event_target_value(&ev).parse::<u32>() {
-                                                        interval_minutes.set(if val < 30 { 30 } else { val });
-                                                    }
-                                                }
+                                                prop:value=move || interval_minutes.get()
+                                                on:input=move |ev| interval_minutes.set(event_target_value(&ev))
                                                 disabled=move || saving.get()
                                             />
                                             <p class="text-xs mt-2.5" style="color: var(--text-secondary); line-height: 1.6;">
@@ -1563,212 +1336,18 @@ fn RuleModal(
                                             </label>
                                             <input
                                                 type="text"
-                                                placeholder="0 * * * *"
+                                                placeholder="0 0 * * * *"
                                                 class="w-full px-4 py-3 rounded-lg border transition-all font-mono text-sm"
                                                 style="background-color: var(--bg-tertiary); border-color: var(--border-secondary); color: var(--text-primary);"
-                                                value=move || cron_expression.get()
+                                                prop:value=move || cron_expression.get()
                                                 on:input=move |ev| cron_expression.set(event_target_value(&ev))
                                                 disabled=move || saving.get()
                                             />
                                             <p class="text-xs mt-2.5" style="color: var(--text-secondary); line-height: 1.6;">
-                                                "Format: sec min hour day month day-of-week (e.g., '0 0 * * *' = every hour at minute 0)"
+                                                "Format: sec min hour day month day-of-week (e.g., '0 0 * * * *' = every hour at minute 0)"
                                             </p>
                                         </div>
                                     </Show>
-                                </div>
-                            </div>
-
-                            <div class="p-6">
-                                <div class="mb-5">
-                                    <h4 class="text-lg font-bold mb-2" style="color: var(--text-primary); line-height: 1.4;">
-                                        "Condition"
-                                    </h4>
-                                    <div class="h-0.5 w-12 rounded-full" style="background-color: var(--accent-primary);"></div>
-                                    <p class="text-xs mt-3" style="color: var(--text-secondary); line-height: 1.6;">
-                                        "Define what criteria torrents must meet for this rule to apply. Currently, only one condition is supported per rule."
-                                    </p>
-                                </div>
-                                <div class="space-y-6">
-                                    <div style="margin-bottom: 1.5rem;">
-                                        <label class="block text-sm font-semibold mb-3" style="color: var(--text-primary); line-height: 1.5;">
-                                            "Condition Type"
-                                        </label>
-                                        <select
-                                            class="w-full px-4 py-3 rounded-lg border transition-all"
-                                            style="background-color: var(--bg-tertiary); border-color: var(--border-secondary); color: var(--text-primary); font-size: 0.9375rem;"
-                                            on:change=move |ev| condition_type.set(event_target_value(&ev))
-                                            disabled=move || saving.get()
-                                        >
-                                        <optgroup label="Time-Based">
-                                            <option value="SeedingTime" selected=move || condition_type.get() == "SeedingTime">"Seeding Time (hours)"</option>
-                                            <option value="StalledTime" selected=move || condition_type.get() == "StalledTime">"Stalled Time (hours)"</option>
-                                            <option value="Age" selected=move || condition_type.get() == "Age">"Age (hours)"</option>
-                                            <option value="ExpiresAt" selected=move || condition_type.get() == "ExpiresAt">"Expires At (hours remaining)"</option>
-                                            <option value="ETA" selected=move || condition_type.get() == "ETA">"ETA (hours)"</option>
-                                        </optgroup>
-                                        <optgroup label="Performance">
-                                            <option value="SeedingRatio" selected=move || condition_type.get() == "SeedingRatio">"Seeding Ratio"</option>
-                                            <option value="DownloadSpeed" selected=move || condition_type.get() == "DownloadSpeed">"Download Speed (bytes/sec)"</option>
-                                            <option value="UploadSpeed" selected=move || condition_type.get() == "UploadSpeed">"Upload Speed (bytes/sec)"</option>
-                                            <option value="Progress" selected=move || condition_type.get() == "Progress">"Progress (%)"</option>
-                                            <option value="Availability" selected=move || condition_type.get() == "Availability">"Availability (0-1)"</option>
-                                        </optgroup>
-                                        <optgroup label="Network">
-                                            <option value="Seeds" selected=move || condition_type.get() == "Seeds">"Seeds (count)"</option>
-                                            <option value="Peers" selected=move || condition_type.get() == "Peers">"Peers (count)"</option>
-                                        </optgroup>
-                                        <optgroup label="Size & Data">
-                                            <option value="FileSize" selected=move || condition_type.get() == "FileSize">"File Size (GB)"</option>
-                                            <option value="TotalUploaded" selected=move || condition_type.get() == "TotalUploaded">"Total Uploaded (GB)"</option>
-                                            <option value="TotalDownloaded" selected=move || condition_type.get() == "TotalDownloaded">"Total Downloaded (GB)"</option>
-                                        </optgroup>
-                                        <optgroup label="Status">
-                                            <option value="DownloadState" selected=move || condition_type.get() == "DownloadState">"Download State"</option>
-                                            <option value="Inactive" selected=move || condition_type.get() == "Inactive">"Inactive"</option>
-                                            <option value="DownloadFinished" selected=move || condition_type.get() == "DownloadFinished">"Download Finished"</option>
-                                            <option value="Cached" selected=move || condition_type.get() == "Cached">"Cached"</option>
-                                            <option value="DownloadPresent" selected=move || condition_type.get() == "DownloadPresent">"Download Present"</option>
-                                        </optgroup>
-                                        <optgroup label="Properties">
-                                            <option value="Private" selected=move || condition_type.get() == "Private">"Private"</option>
-                                            <option value="LongTermSeeding" selected=move || condition_type.get() == "LongTermSeeding">"Long Term Seeding"</option>
-                                            <option value="SeedTorrent" selected=move || condition_type.get() == "SeedTorrent">"Seed Torrent"</option>
-                                            <option value="TorrentFile" selected=move || condition_type.get() == "TorrentFile">"Has Torrent File"</option>
-                                            <option value="AllowZipped" selected=move || condition_type.get() == "AllowZipped">"Allow Zipped"</option>
-                                            <option value="HasMagnet" selected=move || condition_type.get() == "HasMagnet">"Has Magnet Link"</option>
-                                        </optgroup>
-                                    </select>
-                                    </div>
-                                    <Show when=move || condition_type.get() == "SeedingTime">
-                                        <div class="mt-3 p-3.5 rounded-lg" style="background-color: var(--bg-tertiary); border: 1px solid var(--border-secondary);">
-                                            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.6;">
-                                                "Hours since the torrent started seeding (from cached_at timestamp)"
-                                            </p>
-                                        </div>
-                                    </Show>
-                                    <Show when=move || condition_type.get() == "SeedingRatio">
-                                        <div class="mt-3 p-3.5 rounded-lg" style="background-color: var(--bg-tertiary); border: 1px solid var(--border-secondary);">
-                                            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.6;">
-                                                "Upload/download ratio (e.g., 1.0 = uploaded as much as downloaded)"
-                                            </p>
-                                        </div>
-                                    </Show>
-                                    <Show when=move || condition_type.get() == "StalledTime">
-                                        <div class="mt-3 p-3.5 rounded-lg" style="background-color: var(--bg-tertiary); border: 1px solid var(--border-secondary);">
-                                            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.6;">
-                                                "Hours since last update (indicates stalled torrents)"
-                                            </p>
-                                        </div>
-                                    </Show>
-                                    <Show when=move || condition_type.get() == "Age">
-                                        <div class="mt-3 p-3.5 rounded-lg" style="background-color: var(--bg-tertiary); border: 1px solid var(--border-secondary);">
-                                            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.6;">
-                                                "Hours since torrent was created"
-                                            </p>
-                                        </div>
-                                    </Show>
-                                    <Show when=move || condition_type.get() == "Inactive">
-                                        <div class="mt-3 p-3.5 rounded-lg" style="background-color: var(--bg-tertiary); border: 1px solid var(--border-secondary);">
-                                            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.6;">
-                                                "Torrent is not active or in error/failed state (use value 1.0 for Equal)"
-                                            </p>
-                                        </div>
-                                    </Show>
-                                    <Show when=move || condition_type.get() == "DownloadFinished">
-                                        <div class="mt-3 p-3.5 rounded-lg" style="background-color: var(--bg-tertiary); border: 1px solid var(--border-secondary);">
-                                            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.6;">
-                                                "Download is complete (use value 1.0 for Equal)"
-                                            </p>
-                                        </div>
-                                    </Show>
-                                    <Show when=move || condition_type.get() == "Cached">
-                                        <div class="mt-3 p-3.5 rounded-lg" style="background-color: var(--bg-tertiary); border: 1px solid var(--border-secondary);">
-                                            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.6;">
-                                                "Torrent is cached on server (use value 1.0 for Equal)"
-                                            </p>
-                                        </div>
-                                    </Show>
-                                    <Show when=move || condition_type.get() == "DownloadState">
-                                        <div class="mt-3 p-3.5 rounded-lg" style="background-color: var(--bg-tertiary); border: 1px solid var(--border-secondary);">
-                                            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.6;">
-                                                "State: 0=downloading, 1=uploading, 2=stopped, 3=cached (use Equal operator)"
-                                            </p>
-                                        </div>
-                                    </Show>
-                                    <Show when=move || condition_type.get() == "Progress">
-                                        <div class="mt-3 p-3.5 rounded-lg" style="background-color: var(--bg-tertiary); border: 1px solid var(--border-secondary);">
-                                            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.6;">
-                                                "Download progress percentage (0-100)"
-                                            </p>
-                                        </div>
-                                    </Show>
-                                    <Show when=move || condition_type.get() == "FileSize">
-                                        <div class="mt-3 p-3.5 rounded-lg" style="background-color: var(--bg-tertiary); border: 1px solid var(--border-secondary);">
-                                            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.6;">
-                                                "Torrent size in gigabytes"
-                                            </p>
-                                        </div>
-                                    </Show>
-                                    <Show when=move || condition_type.get() == "ETA">
-                                        <div class="mt-3 p-3.5 rounded-lg" style="background-color: var(--bg-tertiary); border: 1px solid var(--border-secondary);">
-                                            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.6;">
-                                                "Estimated time to completion in hours"
-                                            </p>
-                                        </div>
-                                    </Show>
-                                    <Show when=move || condition_type.get() == "Availability">
-                                        <div class="mt-3 p-3.5 rounded-lg" style="background-color: var(--bg-tertiary); border: 1px solid var(--border-secondary);">
-                                            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.6;">
-                                                "Torrent availability (0.0 to 1.0, where 1.0 = fully available)"
-                                            </p>
-                                        </div>
-                                    </Show>
-                                    <Show when=move || condition_type.get() == "ExpiresAt">
-                                        <div class="mt-3 p-3.5 rounded-lg" style="background-color: var(--bg-tertiary); border: 1px solid var(--border-secondary);">
-                                            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.6;">
-                                                "Hours until torrent expires (only for torrents with expiration)"
-                                            </p>
-                                        </div>
-                                    </Show>
-
-                                    <div class="grid grid-cols-1 md:grid-cols-2 gap-5" style="margin-top: 1.5rem;">
-                                        <div>
-                                            <label class="block text-sm font-semibold mb-3" style="color: var(--text-primary); line-height: 1.5;">
-                                                "Operator"
-                                            </label>
-                                            <select
-                                                class="w-full px-4 py-3 rounded-lg border transition-all"
-                                                style="background-color: var(--bg-tertiary); border-color: var(--border-secondary); color: var(--text-primary); font-size: 0.9375rem;"
-                                                on:change=move |ev| condition_operator.set(event_target_value(&ev))
-                                                disabled=move || saving.get()
-                                            >
-                                                <option value="GreaterThan" selected=move || condition_operator.get() == "GreaterThan">"Greater Than (>)"</option>
-                                                <option value="LessThan" selected=move || condition_operator.get() == "LessThan">"Less Than (<)"</option>
-                                                <option value="GreaterThanOrEqual" selected=move || condition_operator.get() == "GreaterThanOrEqual">"Greater Than Or Equal (≥)"</option>
-                                                <option value="LessThanOrEqual" selected=move || condition_operator.get() == "LessThanOrEqual">"Less Than Or Equal (≤)"</option>
-                                                <option value="Equal" selected=move || condition_operator.get() == "Equal">"Equal (=)"</option>
-                                            </select>
-                                        </div>
-
-                                        <div>
-                                            <label class="block text-sm font-semibold mb-3" style="color: var(--text-primary); line-height: 1.5;">
-                                                "Value"
-                                            </label>
-                                            <input
-                                                type="number"
-                                                step="0.1"
-                                                class="w-full px-4 py-3 rounded-lg border transition-all"
-                                                style="background-color: var(--bg-tertiary); border-color: var(--border-secondary); color: var(--text-primary); font-size: 0.9375rem;"
-                                                value=move || condition_value.get().to_string()
-                                                on:input=move |ev| {
-                                                    if let Ok(val) = event_target_value(&ev).parse::<f64>() {
-                                                        condition_value.set(val);
-                                                    }
-                                                }
-                                                disabled=move || saving.get()
-                                            />
-                                        </div>
-                                    </div>
                                 </div>
                             </div>
 
@@ -1779,28 +1358,34 @@ fn RuleModal(
                                     </h4>
                                     <div class="h-0.5 w-12 rounded-full" style="background-color: var(--accent-primary);"></div>
                                     <p class="text-xs mt-3" style="color: var(--text-secondary); line-height: 1.6;">
-                                        "What action should be performed on torrents that match the condition?"
+                                        "The action determines which downloads this rule checks."
                                     </p>
                                 </div>
                                 <div>
-                                    <select
-                                        class="w-full px-4 py-3 rounded-lg border transition-all"
-                                        style="background-color: var(--bg-tertiary); border-color: var(--border-secondary); color: var(--text-primary); font-size: 0.9375rem;"
-                                        on:change=move |ev| action_type.set(event_target_value(&ev))
-                                        disabled=move || saving.get()
-                                    >
-                                <optgroup label="Control">
-                                    <option value="StopSeeding" selected=move || action_type.get() == "StopSeeding">"Stop Seeding"</option>
-                                    <option value="Stop" selected=move || action_type.get() == "Stop">"Stop"</option>
-                                    <option value="Resume" selected=move || action_type.get() == "Resume">"Resume"</option>
-                                    <option value="Restart" selected=move || action_type.get() == "Restart">"Restart"</option>
-                                    <option value="ForceStart" selected=move || action_type.get() == "ForceStart">"Force Start"</option>
-                                    <option value="Reannounce" selected=move || action_type.get() == "Reannounce">"Reannounce"</option>
-                                </optgroup>
-                                <optgroup label="Remove">
-                                    <option value="Delete" selected=move || action_type.get() == "Delete">"Delete"</option>
-                                </optgroup>
-                            </select>
+                                    <torbox-select>
+                                        <select
+                                            aria-label="Action"
+                                            data-value=move || action_type.get()
+                                            prop:value=move || action_type.get()
+                                            class="w-full px-4 py-3 rounded-lg border transition-all"
+                                            style="background-color: var(--bg-tertiary); border-color: var(--border-secondary); color: var(--text-primary); font-size: 0.9375rem;"
+                                            on:change=move |ev| action_type.set(event_target_value(&ev))
+                                            disabled=move || saving.get()
+                                        >
+                                    <optgroup label="Control">
+                                        <option value="StopSeeding" selected=move || action_type.get() == "StopSeeding">"Stop Seeding"</option>
+                                        <option value="Stop" selected=move || action_type.get() == "Stop">"Stop"</option>
+                                        <option value="Resume" selected=move || action_type.get() == "Resume">"Resume"</option>
+                                        <option value="Restart" selected=move || action_type.get() == "Restart">"Restart"</option>
+                                        <option value="ForceStart" selected=move || action_type.get() == "ForceStart">"Force Start"</option>
+                                        <option value="Reannounce" selected=move || action_type.get() == "Reannounce">"Reannounce"</option>
+                                    </optgroup>
+                                    <optgroup label="Remove">
+                                        <option value="Delete" selected=move || action_type.get() == "Delete">"Delete torrent"</option>
+                                        <option value="DeleteUsenet" selected=move || usenet.get()>"Delete Usenet download"</option>
+                                    </optgroup>
+                                </select>
+                                    </torbox-select>
                                     <Show when=move || action_type.get() == "StopSeeding">
                                         <div class="mt-4 p-3.5 rounded-lg" style="background-color: var(--bg-tertiary); border: 1px solid var(--border-secondary);">
                                             <p class="text-xs" style="color: var(--text-secondary); line-height: 1.6;">
@@ -1843,6 +1428,11 @@ fn RuleModal(
                                             </p>
                                         </div>
                                     </Show>
+                                    <Show when=move || usenet.get()>
+                                        <p class="mt-4 text-xs" style="color: var(--text-secondary);">
+                                            "Permanently deletes matching Usenet downloads. Use Age to clean up old downloads, or Inactive to match unfinished downloads that are no longer active."
+                                        </p>
+                                    </Show>
                                     <Show when=move || action_type.get() == "Delete">
                                         <div class="mt-4 p-3.5 rounded-lg" style="background-color: var(--bg-tertiary); border: 1px solid var(--border-secondary);">
                                             <p class="text-xs" style="color: var(--text-secondary); line-height: 1.6;">
@@ -1852,6 +1442,37 @@ fn RuleModal(
                                     </Show>
                                 </div>
                             </div>
+                            <div class="p-6">
+                                <div class="mb-5">
+                                    <h4 class="text-lg font-bold mb-2">"Conditions"</h4>
+                                    <p class="text-xs" style="color: var(--text-secondary);">
+                                        "Only items that match every condition will be affected."
+                                    </p>
+                                </div>
+                                <div class="grid gap-4">
+                                    <For
+                                        each=move || conditions.with(|rows| rows.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+                                        key=|id| *id
+                                        children=move |id| view! {
+                                            <ConditionEditor id=id conditions=conditions saving=saving usenet=usenet/>
+                                        }
+                                    />
+                                    <button
+                                        type="button"
+                                        class="rounded-lg border px-4 py-2 text-sm"
+                                        style="background: var(--bg-tertiary); color: var(--text-primary); border-color: var(--border-primary);"
+                                        disabled=move || saving.get() || conditions.with(|rows| rows.len() >= 20)
+                                        on:click=move |_| add_condition(if usenet.get_untracked() {
+                                            ConditionDraft { kind: "Age".to_owned(), ..ConditionDraft::default() }
+                                        } else {
+                                            ConditionDraft::default()
+                                        })
+                                    >
+                                        "Add condition"
+                                    </button>
+                                </div>
+                            </div>
+
                         </div>
                     </div>
 
@@ -1871,126 +1492,344 @@ fn RuleModal(
                         <button
                             class="px-6 py-3 rounded-lg font-semibold transition-all text-sm"
                             style="background-color: var(--accent-primary); color: var(--text-on-accent); line-height: 1.5; display: inline-flex !important; align-items: center; justify-content: center; box-shadow: var(--shadow-md); width: auto !important; min-width: 100px; max-width: none !important; flex: 0 0 auto !important;"
-                                on:click={
-                                    let on_save_for_click = on_save_arc_clone.clone();
-                                    move |_| {
-                                        #[cfg(feature = "hydrate")]
-                                        {
-                                            saving_save.set(true);
-                                            save_error_save.set(None);
-                                            let rule_name_clone = rule_name_save.clone();
-                                            let rule_enabled_clone = rule_enabled_save.clone();
-                                            let trigger_type_clone = trigger_type_save.clone();
-                                            let cron_expression_clone = cron_expression_save.clone();
-                                            let interval_minutes_clone = interval_minutes_save.clone();
-                                            let condition_type_clone = condition_type_save.clone();
-                                            let condition_operator_clone = condition_operator_save.clone();
-                                            let condition_value_clone = condition_value_save.clone();
-                                            let action_type_clone = action_type_save.clone();
-                                            let editing_rule_id_clone = editing_rule_id_save.clone();
-                                            let saving_clone = saving_save.clone();
-                                            let save_error_clone = save_error_save.clone();
-                                            let on_save_clone = on_save_for_click.clone();
-                                        
+                            on:click={
+                                let on_save = on_save.clone();
+                                move |_| {
+                                    #[cfg(feature = "hydrate")]
+                                    {
+                                        let payload = conditions.with_untracked(|rows| {
+                                            rows.iter().enumerate().map(|(index, (_, row))| {
+                                                row.to_payload().ok_or_else(|| format!("Enter a valid number for condition {}.", index + 1))
+                                            }).collect::<Result<Vec<_>, _>>()
+                                        });
+                                        let conditions = match payload {
+                                            Ok(payload) => payload,
+                                            Err(message) => {
+                                                save_error.set(Some(message));
+                                                return;
+                                            }
+                                        };
+                                        let trigger_config = if trigger_type.get_untracked() == "cron" {
+                                            serde_json::json!({"Cron": {"expression": cron_expression.get_untracked()}})
+                                        } else {
+                                            let Ok(minutes) = interval_minutes.get_untracked().parse::<u32>() else {
+                                                save_error.set(Some("Enter an interval in whole minutes.".to_owned()));
+                                                return;
+                                            };
+                                            serde_json::json!({"Interval": {"minutes": minutes}})
+                                        };
+                                        let request = CreateRuleRequest {
+                                            name: rule_name.get_untracked(),
+                                            enabled: Some(rule_enabled.get_untracked()),
+                                            trigger_config,
+                                            conditions,
+                                            action_config: serde_json::json!({
+                                                "action_type": action_type.get_untracked(),
+                                                "params": null,
+                                            }),
+                                        };
+                                        let id = editing_rule_id.get_untracked();
+                                        let on_save = on_save.clone();
+                                        saving.set(true);
+                                        save_error.set(None);
                                         spawn_local(async move {
-                                            if let Some(window) = web_sys::window() {
-                                                if let Ok(Some(storage)) = window.local_storage() {
-                                                    if let Ok(Some(api_key)) = storage.get_item("api_key") {
-                                                        if !api_key.is_empty() {
-                                                            let trigger_config = if trigger_type_clone.get() == "cron" {
-                                                                serde_json::json!({
-                                                                    "Cron": {
-                                                                        "expression": cron_expression_clone.get()
-                                                                    }
-                                                                })
-                                                            } else {
-                                                                serde_json::json!({
-                                                                    "Interval": {
-                                                                        "minutes": interval_minutes_clone.get()
-                                                                    }
-                                                                })
-                                                            };
-
-                                                            let conditions = vec![serde_json::json!({
-                                                                "type": condition_type_clone.get(),
-                                                                "operator": condition_operator_clone.get(),
-                                                                "value": condition_value_clone.get()
-                                                            })];
-
-                                                            let action_config = serde_json::json!({
-                                                                "action_type": action_type_clone.get(),
-                                                                "params": serde_json::Value::Null
-                                                            });
-
-                                                            let request = CreateRuleRequest {
-                                                                name: rule_name_clone.get(),
-                                                                enabled: Some(rule_enabled_clone.get()),
-                                                                trigger_config,
-                                                                conditions,
-                                                                action_config,
-                                                            };
-
-                                                            let url = if editing_rule_id_clone.get().is_some() {
-                                                                format!("/api/automation/rules/{}", editing_rule_id_clone.get().unwrap())
-                                                            } else {
-                                                                "/api/automation/rules".to_string()
-                                                            };
-
-                                                            let method = if editing_rule_id_clone.get().is_some() { "PUT" } else { "POST" };
-
-                                                            let headers = web_sys::Headers::new().unwrap();
-                                                            headers.set("Authorization", &format!("Bearer {}", api_key)).unwrap();
-                                                            headers.set("Content-Type", "application/json").unwrap();
-                                                            
-                                                            let body = serde_json::to_string(&request).unwrap();
-                                                            let body_js = wasm_bindgen::JsValue::from_str(&body);
-                                                            
-                                                            let init = {
-                                                                let mut i = web_sys::RequestInit::new();
-                                                                i.set_method(method);
-                                                                i.set_headers(&headers);
-                                                                i.set_body(&body_js);
-                                                                i
-                                                            };
-                                                            
-                                                            let promise = window.fetch_with_str_and_init(&url, &init);
-                                                            let future = wasm_bindgen_futures::JsFuture::from(promise);
-                                                            
-                                                            if let Ok(response) = future.await {
-                                                                let resp: web_sys::Response = response.dyn_into().unwrap();
-                                                                let status = resp.status();
-                                                                let body = match resp.text() {
-                                                                    Ok(text_promise) => wasm_bindgen_futures::JsFuture::from(text_promise)
-                                                                        .await
-                                                                        .ok()
-                                                                        .and_then(|value| value.as_string())
-                                                                        .unwrap_or_default(),
-                                                                    Err(_) => String::new(),
-                                                                };
-                                                                saving_clone.set(false);
-                                                                match rule_save_failure_message(status, &body) {
-                                                                    None => on_save_clone(),
-                                                                    Some(message) => save_error_clone.set(Some(message)),
-                                                                }
-                                                            } else {
-                                                                save_error_clone.set(Some("Network request failed".to_string()));
-                                                                saving_clone.set(false);
-                                                            }
-                                                        }
-                                                    }
-                                                }
+                                            let result = save_automation_rule(id, request).await;
+                                            saving.set(false);
+                                            match result {
+                                                Ok(warning) => on_save(warning),
+                                                Err(error) => save_error.set(Some(error)),
                                             }
                                         });
                                     }
                                 }
                             }
-                            disabled=move || saving_save.get()
+                            disabled=move || saving.get()
                             >
-                                {move || if saving_save.get() { "Saving..." } else { "Save" }}
+                                {move || if saving.get() { "Saving..." } else { "Save" }}
                             </button>
                         </div>
-                    </div>
+        </dialog>
+    }
+}
+
+#[cfg(feature = "hydrate")]
+#[derive(serde::Deserialize)]
+struct RuleRunResult {
+    success: bool,
+    items_processed: i32,
+    total_items: i32,
+    error_message: Option<String>,
+}
+
+#[cfg(feature = "hydrate")]
+async fn save_automation_rule(id: Option<i64>, request: CreateRuleRequest) -> Result<Option<String>, String> {
+    let (url, method) = match id {
+        Some(id) => (format!("/api/automation/rules/{id}"), "PUT"),
+        None => ("/api/automation/rules".to_owned(), "POST"),
+    };
+    let body = serde_json::to_string(&request).map_err(|_| "Could not encode the rule.")?;
+    let (status, text) = automation_fetch(&url, method, Some(body)).await?;
+    if let Some(message) = rule_save_failure_message(status, &text) {
+        return Err(message);
+    }
+    let response = serde_json::from_str::<ApiResponse<AutomationRule>>(&text)
+        .map_err(|_| "Invalid server response.")?;
+    if response.data.is_none() {
+        return Err("The server did not return the saved rule.".to_owned());
+    }
+    Ok(response.error)
+}
+
+#[cfg(feature = "hydrate")]
+async fn automation_request<T: serde::de::DeserializeOwned>(
+    url: &str,
+    method: &str,
+    body: Option<String>,
+) -> Result<T, String> {
+    automation_response::<T>(url, method, body)
+        .await?
+        .data
+        .ok_or_else(|| "The server did not return the requested data.".to_owned())
+}
+
+#[cfg(feature = "hydrate")]
+async fn automation_fetch(url: &str, method: &str, body: Option<String>) -> Result<(u16, String), String> {
+    let window = web_sys::window().ok_or("The browser window is unavailable.")?;
+    let api_key = window.local_storage().ok().flatten()
+        .and_then(|storage| storage.get_item("api_key").ok().flatten())
+        .filter(|key| !key.is_empty())
+        .ok_or("Sign in again to manage automation rules.")?;
+    let headers = web_sys::Headers::new().map_err(|_| "Could not prepare the request.")?;
+    headers.set("Authorization", &format!("Bearer {api_key}"))
+        .map_err(|_| "Sign in again to manage automation rules.")?;
+    let init = web_sys::RequestInit::new();
+    init.set_method(method);
+    init.set_headers(&headers);
+    if let Some(body) = body {
+        headers.set("Content-Type", "application/json")
+            .map_err(|_| "Could not prepare the request.")?;
+        init.set_body(&wasm_bindgen::JsValue::from_str(&body));
+    }
+
+    let response = wasm_bindgen_futures::JsFuture::from(window.fetch_with_str_and_init(url, &init))
+        .await.map_err(|_| "Network request failed.")?
+        .dyn_into::<web_sys::Response>().map_err(|_| "Invalid server response.")?;
+    let text = wasm_bindgen_futures::JsFuture::from(
+        response.text().map_err(|_| "Could not read the server response.")?
+    ).await.ok().and_then(|text| text.as_string()).unwrap_or_default();
+    Ok((response.status(), text))
+}
+
+#[cfg(feature = "hydrate")]
+async fn automation_response<T: serde::de::DeserializeOwned>(
+    url: &str,
+    method: &str,
+    body: Option<String>,
+) -> Result<ApiResponse<T>, String> {
+    let (status, text) = automation_fetch(url, method, body).await?;
+    if method == "DELETE" && status == 204 {
+        return Ok(ApiResponse { success: true, error: None, data: None });
+    }
+    let payload = serde_json::from_str::<ApiResponse<T>>(&text).ok();
+    let fallback = || format!("Request failed (HTTP {status}).");
+    match payload {
+        Some(payload) if (200..300).contains(&status) && payload.success => Ok(payload),
+        Some(payload) => Err(payload.error.unwrap_or_else(fallback)),
+        None => Err(fallback()),
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct ConditionDraft {
+    kind: String,
+    operator: String,
+    value: String,
+}
+
+impl Default for ConditionDraft {
+    fn default() -> Self {
+        Self {
+            kind: "SeedingTime".to_owned(),
+            operator: "GreaterThan".to_owned(),
+            value: "24".to_owned(),
+        }
+    }
+}
+
+impl ConditionDraft {
+    fn to_payload(&self) -> Option<serde_json::Value> {
+        let value = self.value.trim().parse::<f64>().ok().filter(|value| value.is_finite())?;
+        Some(serde_json::json!({
+            "type": self.kind,
+            "operator": self.operator,
+            "value": value,
+        }))
+    }
+}
+
+type ConditionOptions = &'static [(&'static str, &'static str)];
+
+const CONDITION_GROUPS: &[(&str, ConditionOptions)] = &[
+    ("Time-Based", &[
+        ("SeedingTime", "Seeding Time (hours)"),
+        ("StalledTime", "Stalled Time (hours)"),
+        ("Age", "Age (hours)"),
+        ("ExpiresAt", "Expires At (hours remaining)"),
+        ("ETA", "ETA (hours)"),
+    ]),
+    ("Performance", &[
+        ("SeedingRatio", "Seeding Ratio"),
+        ("DownloadSpeed", "Download Speed (bytes/sec)"),
+        ("UploadSpeed", "Upload Speed (bytes/sec)"),
+        ("Progress", "Progress (0–1)"),
+        ("Availability", "Availability (0-1)"),
+    ]),
+    ("Network", &[
+        ("Seeds", "Seeds (count)"),
+        ("Peers", "Peers (count)"),
+    ]),
+    ("Size & Data", &[
+        ("FileSize", "File Size (GiB)"),
+        ("TotalUploaded", "Total Uploaded (GiB)"),
+        ("TotalDownloaded", "Total Downloaded (GiB)"),
+    ]),
+    ("Status", &[
+        ("DownloadState", "Download State"),
+        ("Inactive", "Inactive"),
+        ("DownloadFinished", "Download Finished"),
+        ("Cached", "Cached"),
+        ("DownloadPresent", "Download Present"),
+    ]),
+    ("Properties", &[
+        ("Private", "Private"),
+        ("LongTermSeeding", "Long Term Seeding"),
+        ("SeedTorrent", "Seed Torrent"),
+        ("TorrentFile", "Has Torrent File"),
+        ("AllowZipped", "Allow Zipped"),
+        ("HasMagnet", "Has Magnet Link"),
+    ]),
+];
+
+fn usenet_condition(value: &str) -> bool {
+    matches!(value, "Age" | "Inactive" | "DownloadFinished" | "Cached" |
+        "DownloadPresent" | "DownloadSpeed" | "FileSize" | "Progress" |
+        "ETA" | "ExpiresAt")
+}
+
+const CONDITION_OPERATORS: ConditionOptions = &[
+    ("GreaterThan", "Greater than (>)"),
+    ("LessThan", "Less than (<)"),
+    ("GreaterThanOrEqual", "Greater than or equal (≥)"),
+    ("LessThanOrEqual", "Less than or equal (≤)"),
+    ("Equal", "Equal (=)"),
+];
+
+#[component]
+fn ConditionEditor(
+    id: usize,
+    conditions: RwSignal<Vec<(usize, ConditionDraft)>>,
+    saving: RwSignal<bool>,
+    usenet: Signal<bool>,
+) -> impl IntoView {
+    let draft = Memo::new(move |_| conditions.with(|rows| {
+        rows.iter().find(|(row_id, _)| *row_id == id).map(|(_, row)| row.clone())
+    }));
+    let set_field = move |field: fn(&mut ConditionDraft) -> &mut String, value| {
+        conditions.update(|rows| {
+            if let Some((_, row)) = rows.iter_mut().find(|(row_id, _)| *row_id == id) {
+                *field(row) = value;
+            }
+        });
+    };
+    let kind_value = move || draft.with(|row| row.as_ref().map(|row| row.kind.clone()).unwrap_or_default());
+    let operator_value = move || draft.with(|row| row.as_ref().map(|row| row.operator.clone()).unwrap_or_default());
+    let field_style = "background: var(--bg-tertiary); border-color: var(--border-primary); color: var(--text-primary);";
+    view! {
+        <fieldset class="grid gap-3 rounded-lg border p-3" style="min-width: 0; border-color: var(--border-primary);">
+            <legend class="px-2 text-sm">
+                {move || conditions.with(|rows| rows.iter().position(|(row_id, _)| *row_id == id)
+                    .map(|index| format!("Condition {}", index + 1)).unwrap_or_default())}
+            </legend>
+            <div class="grid gap-1 text-sm">
+                <span>"Condition type"</span>
+                <torbox-select>
+                    <select
+                        aria-label="Condition type"
+                        data-value=kind_value
+                        prop:value=kind_value
+                        class="w-full rounded-lg border px-3 py-2"
+                        style=field_style
+                        disabled=move || saving.get()
+                        on:change=move |ev| set_field(|row| &mut row.kind, event_target_value(&ev))
+                    >
+                        {CONDITION_GROUPS.iter().map(|&(group, options)| view! {
+                            <optgroup label=group>
+                                {options.iter().map(|&(value, label)| view! {
+                                    <option value=value disabled=move || usenet.get() && !usenet_condition(value) selected=move || draft.with(|row| row.as_ref().is_some_and(|row| row.kind == value))>
+                                        {label}
+                                    </option>
+                                }).collect_view()}
+                            </optgroup>
+                        }).collect_view()}
+                    </select>
+                </torbox-select>
+            </div>
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div class="grid gap-1 text-sm">
+                    <span>"Operator"</span>
+                    <torbox-select>
+                        <select
+                            aria-label="Operator"
+                            data-value=operator_value
+                            prop:value=operator_value
+                            class="w-full rounded-lg border px-3 py-2"
+                            style=field_style
+                            disabled=move || saving.get()
+                            on:change=move |ev| set_field(|row| &mut row.operator, event_target_value(&ev))
+                        >
+                            {CONDITION_OPERATORS.iter().map(|&(value, label)| view! {
+                                <option value=value selected=move || draft.with(|row| row.as_ref().is_some_and(|row| row.operator == value))>
+                                    {label}
+                                </option>
+                            }).collect_view()}
+                        </select>
+                    </torbox-select>
                 </div>
-        </Show>
+                <label class="grid gap-1 text-sm">
+                    "Value"
+                    <input
+                        aria-label="Value"
+                        type="number"
+                        step="any"
+                        class="w-full rounded-lg border px-3 py-2"
+                        style=field_style
+                        value=move || draft.with(|row| row.as_ref().map(|row| row.value.clone()).unwrap_or_default())
+                        on:input=move |ev| set_field(|row| &mut row.value, event_target_value(&ev))
+                        disabled=move || saving.get()
+                    />
+                </label>
+            </div>
+            <Show when=move || usenet.get() && draft.with(|row| row.as_ref().is_some_and(|row| !usenet_condition(&row.kind)))>
+                <p class="text-xs" style="color: var(--accent-warning);">"Choose a condition available for Usenet downloads."</p>
+            </Show>
+            <p class="text-xs" style="color: var(--text-secondary);">
+                {move || draft.with(|row| match row.as_ref().map(|row| row.kind.as_str()) {
+                    Some("DownloadState") => "Use Equal with 0 for downloading, 1 for uploading, 2 for stopped, or 3 for cached.",
+                    Some("Inactive" | "DownloadFinished" | "Cached" | "Private" | "LongTermSeeding" |
+                         "SeedTorrent" | "DownloadPresent" | "TorrentFile" | "AllowZipped" | "HasMagnet") =>
+                        "Use Equal with 1 for yes or 0 for no.",
+                    _ => "",
+                })}
+            </p>
+            <button
+                type="button"
+                class="justify-self-start rounded-lg border px-3 py-2 text-sm"
+                style=field_style
+                disabled=move || saving.get() || conditions.with(|rows| rows.len() <= 1)
+                on:click=move |_| conditions.update(|rows| rows.retain(|(row_id, _)| *row_id != id))
+            >
+                "Remove condition"
+            </button>
+        </fieldset>
     }
 }

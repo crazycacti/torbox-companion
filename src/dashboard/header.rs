@@ -256,7 +256,7 @@ pub fn DashboardHeader() -> impl IntoView {
                         role="tab"
                         type="button"
                         class="dashboard-tab px-4 py-2 text-sm font-medium rounded-lg transition-colors"
-                        aria-selected=move || active_tab.get() == "overview"
+                        aria-selected=move || (active_tab.get() == "overview").to_string()
                         style={move || {
                             if active_tab.get() == "overview" {
                                 "color: var(--text-primary); background-color: var(--bg-tertiary);"
@@ -272,7 +272,7 @@ pub fn DashboardHeader() -> impl IntoView {
                         role="tab"
                         type="button"
                         class="dashboard-tab px-4 py-2 text-sm font-medium rounded-lg transition-colors"
-                        aria-selected=move || active_tab.get() == "automations"
+                        aria-selected=move || (active_tab.get() == "automations").to_string()
                         style={move || {
                             if active_tab.get() == "automations" {
                                 "color: var(--text-primary); background-color: var(--bg-tertiary);"
@@ -288,7 +288,7 @@ pub fn DashboardHeader() -> impl IntoView {
                         role="tab"
                         type="button"
                         class="dashboard-tab px-4 py-2 text-sm font-medium rounded-lg transition-colors"
-                        aria-selected=move || active_tab.get() == "themes"
+                        aria-selected=move || (active_tab.get() == "themes").to_string()
                         style={move || {
                             if active_tab.get() == "themes" {
                                 "color: var(--text-primary); background-color: var(--bg-tertiary);"
@@ -304,7 +304,7 @@ pub fn DashboardHeader() -> impl IntoView {
                         role="tab"
                         type="button"
                         class="dashboard-tab px-4 py-2 text-sm font-medium rounded-lg transition-colors"
-                        aria-selected=move || active_tab.get() == "user"
+                        aria-selected=move || (active_tab.get() == "user").to_string()
                         style={move || {
                             if active_tab.get() == "user" {
                                 "color: var(--text-primary); background-color: var(--bg-tertiary);"
@@ -354,7 +354,7 @@ pub fn DashboardHeader() -> impl IntoView {
                         class="icon-btn md:hidden"
                         on:click=toggle_mobile_menu
                         aria-label="Toggle menu"
-                        aria-expanded=move || mobile_menu_open.get()
+                        aria-expanded=move || mobile_menu_open.get().to_string()
                     >
                         <Show when=move || !mobile_menu_open.get()>
                             <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">

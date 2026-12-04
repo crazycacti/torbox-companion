@@ -109,7 +109,7 @@ async fn main() {
     let api_proxy_routes = torbox_companion::api::proxy::create_api_proxy_routes();
     let app = app.merge(api_proxy_routes);
 
-    let automation_routes = create_routes(database.clone(), scheduler.clone(), max_rules_per_user, rule_execution_timeout_secs)
+    let automation_routes = create_routes(database.clone(), scheduler.clone(), max_rules_per_user)
         .layer(middleware::from_fn(torbox_companion::api::proxy::rate_limit_middleware));
     let app = app
         .merge(automation_routes)
@@ -120,6 +120,16 @@ async fn main() {
 
     let shutdown_scheduler = scheduler.clone();
     let shutdown = async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut terminate = signal(SignalKind::terminate()).expect("Failed to install SIGTERM handler");
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => result.expect("Failed to install CTRL+C signal handler"),
+                _ = terminate.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
         tokio::signal::ctrl_c()
             .await
             .expect("Failed to install CTRL+C signal handler");

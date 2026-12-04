@@ -44,10 +44,56 @@ pub fn ThemesTab() -> impl IntoView {
         }
     };
     
-    let open_custom_editor = move |_| {
+    let theme_dialog = NodeRef::<leptos::html::Dialog>::new();
+    #[cfg(target_arch = "wasm32")]
+    let theme_opener = StoredValue::new_local(None::<web_sys::HtmlElement>);
+    let open_custom_editor = move |event: leptos::ev::MouseEvent| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            use wasm_bindgen::JsCast;
+            let opener = event.target()
+                .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                .and_then(|target| target.closest("button").ok().flatten())
+                .and_then(|button| button.dyn_into::<web_sys::HtmlElement>().ok());
+            theme_opener.set_value(opener);
+        }
+        custom_colors.set(current_theme.get_untracked().colors);
         show_custom_editor.set(true);
     };
-    
+    let cancel_custom_editor = move || {
+        current_theme.get_untracked().apply_to_document();
+        show_custom_editor.set(false);
+    };
+    let save_custom_editor = {
+        let theme_manager = theme_manager.clone();
+        move |_| {
+            let theme = crate::themes::custom_theme::CustomTheme::create_with_colors(custom_colors.get_untracked());
+            theme_manager.set_theme(theme.clone());
+            theme_manager.save_custom_theme(theme);
+            show_custom_editor.set(false);
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    Effect::new(move |_| {
+        let is_open = show_custom_editor.get();
+        if let Some(dialog) = theme_dialog.get() {
+            if is_open && !dialog.open() {
+                dialog.set_scroll_top(0);
+                if let Err(error) = dialog.show_modal() {
+                    leptos::logging::error!("Could not open the theme editor: {:?}", error);
+                    show_custom_editor.set(false);
+                }
+            } else if !is_open && dialog.open() {
+                dialog.close();
+                if let Some(opener) = theme_opener.get_value() {
+                    if let Err(error) = opener.focus() {
+                        leptos::logging::warn!("Could not restore focus to the theme editor button: {:?}", error);
+                    }
+                }
+            }
+        }
+    });
+
     let reset_to_default = {
         let theme_manager = theme_manager.clone();
         move |_| {
@@ -377,80 +423,37 @@ pub fn ThemesTab() -> impl IntoView {
                 </button>
             </div>
             
-            // Custom Theme Editor Modal
-            <Show when=move || show_custom_editor.get()>
-                {
-                    let theme_manager = theme_manager.clone();
-                    let custom_colors = custom_colors.clone();
-                    let show_custom_editor_clone = show_custom_editor.clone();
-                    let show_custom_editor_clone2 = show_custom_editor.clone();
-                    let show_custom_editor_clone3 = show_custom_editor.clone();
-                    move || {
-                        let theme_manager = theme_manager.clone();
-                        let custom_colors = custom_colors.clone();
-                        let show_custom_editor = show_custom_editor_clone.clone();
-                        let show_custom_editor2 = show_custom_editor_clone2.clone();
-                        let show_custom_editor3 = show_custom_editor_clone3.clone();
-                        view! {
-                            <div class="fixed inset-0 flex items-center justify-center z-50 p-4" style="background-color: rgba(0, 0, 0, 0.5);">
-                                <div class="rounded-xl border max-w-4xl w-full max-h-[90vh] overflow-y-auto mx-2 sm:mx-4" style="background-color: var(--bg-secondary); border-color: var(--border-secondary);">
-                                    <div class="p-4 sm:p-6">
-                                        <div class="flex items-center justify-between mb-4 sm:mb-6">
-                                            <h3 class="text-xl sm:text-2xl font-bold" style="color: var(--text-primary);">"Custom Theme Editor"</h3>
-                                            <button
-                                                class="transition-colors"
-                                                style="color: var(--text-secondary);"
-                                                on:click=move |_| show_custom_editor.set(false)
-                                            >
-                                                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
-                                                </svg>
-                                            </button>
-                                        </div>
-                                        
-                                        <CustomThemeEditor colors=custom_colors/>
-                                        
-                                        <div class="flex flex-col sm:flex-row justify-end gap-3 sm:gap-4 sm:space-x-0 mt-4 sm:mt-6 pt-4 sm:pt-6 border-t" style="border-color: var(--border-secondary);">
-                                            <button
-                                                class="px-4 sm:px-6 py-2.5 sm:py-3 rounded-lg transition-colors font-medium text-sm sm:text-base w-full sm:w-auto"
-                                                style="background-color: var(--bg-tertiary); color: var(--text-primary);"
-                                                on:click=move |_| show_custom_editor2.set(false)
-                                            >
-                                                "Cancel"
-                                            </button>
-                                            <button
-                                                class="px-4 sm:px-6 py-2.5 sm:py-3 rounded-lg transition-colors font-medium text-sm sm:text-base w-full sm:w-auto"
-                                                style="background-color: var(--accent-primary); color: var(--text-primary);"
-                                                on:click=move |_| {
-                                                    let colors = custom_colors.get();
-                                                    let custom_theme = crate::themes::custom_theme::CustomTheme::create_with_colors(colors);
-                                                    theme_manager.set_theme(custom_theme.clone());
-                                                    theme_manager.save_custom_theme(custom_theme);
-                                                    show_custom_editor3.set(false);
-                                                }
-                                            >
-                                                "Save Theme"
-                                            </button>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        }
-                    }
+            <dialog
+                node_ref=theme_dialog
+                class="theme-editor-dialog rounded-xl border"
+                aria-labelledby="theme-editor-title"
+                on:cancel=move |event: leptos::ev::Event| {
+                    event.prevent_default();
+                    cancel_custom_editor();
                 }
-            </Show>
+            >
+                <div class="p-4 sm:p-6">
+                    <div class="flex items-center justify-between mb-4 sm:mb-6">
+                        <h3 id="theme-editor-title" class="text-xl sm:text-2xl font-bold">"Custom Theme Editor"</h3>
+                        <button type="button" class="toolbar-btn" aria-label="Close theme editor"
+                            autofocus on:click=move |_| cancel_custom_editor()
+                        >"×"</button>
+                    </div>
+                    <CustomThemeEditor colors=custom_colors/>
+                    <div class="flex flex-col sm:flex-row justify-end gap-3 mt-4 pt-4 border-t" style="border-color: var(--border-secondary);">
+                        <button type="button" class="toolbar-btn" on:click=move |_| cancel_custom_editor()>"Cancel"</button>
+                        <button type="button" class="toolbar-btn" on:click=save_custom_editor>"Save Theme"</button>
+                    </div>
+                </div>
+            </dialog>
         </div>
     }
 }
 
 #[component]
 fn CustomThemeEditor(colors: RwSignal<ColorPalette>) -> impl IntoView {
-    let theme_manager = use_context::<ThemeManager>()
-        .expect("ThemeManager should be provided");
-    
     let update_color = {
         let colors = colors.clone();
-        let theme_manager = theme_manager.clone();
         move |field: &str, value: String| {
             colors.update(|colors| {
                 match field {
@@ -470,8 +473,7 @@ fn CustomThemeEditor(colors: RwSignal<ColorPalette>) -> impl IntoView {
             
             // Apply the updated theme in real-time
             let updated_colors = colors.get();
-            let custom_theme = crate::themes::custom_theme::CustomTheme::create_with_colors(updated_colors);
-            theme_manager.set_theme(custom_theme);
+            crate::themes::custom_theme::CustomTheme::create_with_colors(updated_colors).apply_to_document();
         }
     };
     

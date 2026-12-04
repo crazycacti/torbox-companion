@@ -14,6 +14,15 @@ pub fn MainDashboard() -> impl IntoView {
     let context = use_context::<DashboardContext>()
         .expect("DashboardContext should be provided");
     
+    #[cfg(target_arch = "wasm32")]
+    leptos_use::use_event_listener(leptos_use::use_window(), leptos::ev::storage, |event: leptos::ev::StorageEvent| {
+        if event.key().is_none_or(|key| key == "api_key") {
+            if let Some(window) = web_sys::window() {
+                let _ = window.location().reload();
+            }
+        }
+    });
+
     let active_tab = context.active_tab;
 
     view! {
