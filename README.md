@@ -85,7 +85,7 @@ Schedule automated actions on torrents or clean up Usenet downloads. A download 
 ### Features
 
 - Multiple conditions (seeding time, ratio, stalled time, file size, progress, etc.)
-- Cron triggers (six fields starting with seconds; day of week 1 is Sunday, 7 is Saturday; at least 30 minutes between runs) or interval triggers (30 minutes or more, counted from the last run)
+- Cron triggers (six fields starting with seconds; day of week 1 is Sunday, 7 is Saturday; at least 30 minutes between runs) or interval triggers (30 minutes or more, counted from the last scheduled run)
 - Torrent actions: stop seeding, delete, stop, resume, restart, reannounce, force start
 - To remove Usenet downloads, select **Delete Usenet download** and choose a condition such as **Age** or **Inactive**.
 - Execution logs with success/failure status

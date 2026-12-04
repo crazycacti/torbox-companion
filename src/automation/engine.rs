@@ -200,8 +200,12 @@ impl AutomationEngine {
                 let status_lower = item.download_state.to_lowercase();
                 
                 if status_lower.contains("stalled") {
-                    DateTime::parse_from_rfc3339(&item.updated_at).ok()
-                        .map(|updated| (now - updated.timestamp()) as f64 / 3600.0)
+                    if let Ok(created_time) = DateTime::parse_from_rfc3339(&item.created_at) {
+                        let elapsed = now - created_time.timestamp();
+                        Some(elapsed as f64 / 3600.0)
+                    } else {
+                        Some(0.0)
+                    }
                 } else {
                     let is_downloading_status = status_lower == "downloading" 
                         || status_lower == "active" 

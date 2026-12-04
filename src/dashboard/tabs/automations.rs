@@ -1681,7 +1681,7 @@ const CONDITION_GROUPS: &[(&str, ConditionOptions)] = &[
         ("SeedingRatio", "Seeding Ratio"),
         ("DownloadSpeed", "Download Speed (bytes/sec)"),
         ("UploadSpeed", "Upload Speed (bytes/sec)"),
-        ("Progress", "Progress (0–1)"),
+        ("Progress", "Progress (0-1)"),
         ("Availability", "Availability (0-1)"),
     ]),
     ("Network", &[

@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tokio_cron_scheduler::{Job, JobScheduler, JobSchedulerError};
 use uuid::Uuid;
 
+const OUTER_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
 pub const MIN_CRON_GAP_MINUTES: i64 = 30;
 const CRON_GAP_SAMPLE_SIZE: usize = 64;
 
@@ -324,7 +325,7 @@ impl AutomationScheduler {
                     Ok(uuid) => { schedule.jobs.insert(id, (uuid, rule.trigger_config)); }
                     Err(error) => errors.push(format!("Failed to schedule rule {id}: {error}")),
                 },
-                Err(error) => errors.push(format!("Invalid schedule for rule {id}: {error}")),
+                Err(error) => log!("Rule {id}: skipped, invalid schedule: {error}"),
             }
         }
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
@@ -458,7 +459,7 @@ async fn execute_and_log(
     execution_type: &str,
 ) -> Result<ExecutionResult, String> {
     let result = match api_key {
-        Ok(key) => tokio::time::timeout(timeout, AutomationEngine::new().execute_rule(rule, key, timeout))
+        Ok(key) => tokio::time::timeout(timeout.saturating_add(OUTER_TIMEOUT_GRACE), AutomationEngine::new().execute_rule(rule, key, timeout))
             .await
             .unwrap_or_else(|_| Err(format!("Rule execution timed out after {} seconds", timeout.as_secs()))),
         Err(error) => Err(error.to_owned()),

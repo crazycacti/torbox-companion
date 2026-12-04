@@ -3,6 +3,7 @@ services:
     image: ghcr.io/crazycacti/torbox-companion:latest
     container_name: torbox-companion
     restart: unless-stopped
+    stop_grace_period: 150s
     ports:
       - "3000:3000"
     volumes:

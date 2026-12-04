@@ -815,7 +815,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn impossible_cron_rejected_but_existing_bad_schedule_does_not_hide_new_writes() {
+    async fn impossible_cron_rejected_and_bad_stored_rule_is_skipped_without_degrading_others() {
         let state = state().await;
         let key = "fixture-owner";
         let owner = headers(key);
@@ -835,23 +835,23 @@ mod tests {
         let legacy_id = state.database.save_rule(&legacy, 10).await.unwrap().unwrap();
         state.scheduler.start().await.unwrap();
 
-        let degraded = health_check(state.clone()).await.0;
-        assert!(!degraded.success);
-        assert_eq!(degraded.data.unwrap()["scheduler"], "degraded");
+        let health = health_check(state.clone()).await.0;
+        assert!(health.success);
+        assert_eq!(health.data.unwrap()["scheduler"], "running");
+        assert!(state.scheduler.get_next_run_time(legacy_id).await.unwrap().is_none());
 
         let saved = create_rule(owner.clone(), state.clone(),
             request("Valid", TriggerConfig::Interval { minutes: 90 })).await.unwrap().0;
         assert!(saved.success);
-        assert!(saved.error.unwrap().contains("change was saved"));
+        assert!(saved.error.is_none());
         let saved_id = saved.data.unwrap().id.unwrap();
         assert!(state.database.get_rule_by_id(saved_id, &hash).await.unwrap().is_some());
         assert!(state.scheduler.get_next_run_time(saved_id).await.unwrap().is_some());
 
         let delete = delete_rule(Path(legacy_id), owner, state.clone()).await.unwrap();
         assert_eq!(delete.status(), StatusCode::OK);
-        let recovered = health_check(state.clone()).await.0;
-        assert!(recovered.success);
-        assert_eq!(recovered.data.unwrap()["scheduler"], "running");
+        let after_delete = health_check(state.clone()).await.0;
+        assert!(after_delete.success);
         state.scheduler.shutdown().await.unwrap();
     }
 }
