@@ -109,8 +109,11 @@ async fn main() {
     let api_proxy_routes = torbox_companion::api::proxy::create_api_proxy_routes();
     let app = app.merge(api_proxy_routes);
 
-    let automation_routes = create_routes(database.clone(), scheduler.clone(), max_rules_per_user, rule_execution_timeout_secs);
-    let app = app.merge(automation_routes);
+    let automation_routes = create_routes(database.clone(), scheduler.clone(), max_rules_per_user, rule_execution_timeout_secs)
+        .layer(middleware::from_fn(torbox_companion::api::proxy::rate_limit_middleware));
+    let app = app
+        .merge(automation_routes)
+        .layer(middleware::from_fn(torbox_companion::security_headers::security_headers_middleware));
 
     log!("listening on http://{}", &addr);
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();

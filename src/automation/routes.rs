@@ -54,6 +54,25 @@ fn extract_api_key(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+const MAX_LOG_LIMIT: i32 = 500;
+const MAX_BULK_DELETE: usize = 1000;
+const DEFAULT_LOG_LIMIT: i32 = 100;
+
+async fn verify_api_key_with_torbox(api_key: &str) -> Result<(), StatusCode> {
+    use crate::api::{ApiError, TorboxClient};
+    match TorboxClient::new(api_key.to_string()).get_user(None).await {
+        Ok(_) => Ok(()),
+        Err(ApiError::HttpError { status_code: 200..=299, message }) if message.starts_with("JSON parse error") => Ok(()),
+        Err(ApiError::HttpError { status_code: 401 | 403, .. }) | Err(ApiError::AuthenticationError) => {
+            Err(StatusCode::UNAUTHORIZED)
+        }
+        Err(ApiError::HttpError { status_code: 429, .. }) | Err(ApiError::RateLimitError) => {
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        }
+        Err(_) => Err(StatusCode::BAD_GATEWAY),
+    }
+}
+
 async fn get_api_key_hash(api_key: &str) -> String {
     EncryptionService::hash_api_key(api_key)
 }
@@ -106,6 +125,8 @@ fn validate_rule(rule: &CreateRuleRequest) -> Result<(), String> {
             }) {
                 return Err(format!("Invalid cron expression: {}", e));
             }
+
+            crate::automation::scheduler::check_cron_min_gap(expr)?;
         }
         TriggerConfig::Interval { minutes } => {
             if *minutes > 525600 {
@@ -274,6 +295,16 @@ async fn create_rule(
     }
 
     let api_key_hash = get_api_key_hash(&api_key).await;
+
+    let key_known = state.database.has_api_key(&api_key_hash).await.map_err(|e| {
+        log!("Failed to check API key: {}", e);
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    if !key_known {
+        if let Err(status) = verify_api_key_with_torbox(&api_key).await {
+            return Err(status);
+        }
+    }
 
     let current_rule_count = state.database.count_rules_by_api_key(&api_key_hash).await
         .map_err(|e| {
@@ -450,7 +481,8 @@ async fn get_rule_logs(
 
     let limit = query.get("limit")
         .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(100);
+        .unwrap_or(DEFAULT_LOG_LIMIT)
+        .clamp(1, MAX_LOG_LIMIT);
 
     match state.database.get_execution_logs(Some(*id), &api_key_hash, limit).await {
         Ok(logs) => Ok(Json(ApiResponse {
@@ -596,6 +628,10 @@ async fn bulk_delete_rules(
     let delete_request: BulkDeleteRequest = serde_json::from_value(payload.0)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
 
+    if delete_request.rule_ids.len() > MAX_BULK_DELETE {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
     if delete_request.rule_ids.is_empty() {
         return Ok(Json(ApiResponse {
             success: false,
@@ -607,7 +643,7 @@ async fn bulk_delete_rules(
     let mut deleted_count = 0;
     let mut errors = Vec::new();
 
-    log!("Bulk delete request: {} rule IDs for API key hash: {}", delete_request.rule_ids.len(), api_key_hash);
+    log!("Bulk delete request: {} rule IDs", delete_request.rule_ids.len());
 
     for rule_id in &delete_request.rule_ids {
         match state.database.delete_rule(*rule_id, &api_key_hash).await {

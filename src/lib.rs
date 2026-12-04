@@ -12,6 +12,9 @@ pub mod notifications;
 pub mod logging;
 
 #[cfg(feature = "ssr")]
+pub mod security_headers;
+
+#[cfg(feature = "ssr")]
 pub mod automation;
 
 #[cfg(feature = "hydrate")]

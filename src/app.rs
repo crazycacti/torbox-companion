@@ -24,7 +24,7 @@ fn rybbit_analytics_scripts() -> impl IntoView {
     let src_json = serde_json::to_string(&script_src).unwrap_or_default();
     let id_json = serde_json::to_string(site_id).unwrap_or_default();
     let boot = format!(
-        "(function(){{try{{window.__TBC_RYBBIT__=1;var el=document.createElement(\"script\");el.src={src_json};el.defer=true;el.setAttribute(\"data-site-id\",{id_json});document.head.appendChild(el);}}catch(e){{}}}})();",
+        "(function(){{try{{if(window.location.pathname===\"/stream\")return;window.__TBC_RYBBIT__=1;var el=document.createElement(\"script\");el.src={src_json};el.defer=true;el.setAttribute(\"data-site-id\",{id_json});document.head.appendChild(el);}}catch(e){{}}}})();",
         src_json = src_json,
         id_json = id_json,
     );

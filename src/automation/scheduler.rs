@@ -7,6 +7,29 @@ use tokio::sync::Mutex;
 use tokio_cron_scheduler::{Job, JobScheduler};
 use uuid::Uuid;
 
+pub const MIN_CRON_GAP_MINUTES: i64 = 30;
+const CRON_GAP_SAMPLE_SIZE: usize = 64;
+
+pub fn check_cron_min_gap(expression: &str) -> Result<(), String> {
+    use std::str::FromStr;
+    let schedule = cron::Schedule::from_str(expression.trim())
+        .map_err(|e| format!("Invalid cron expression: {}", e))?;
+    let runs: Vec<_> = schedule.upcoming(chrono::Utc).take(CRON_GAP_SAMPLE_SIZE).collect();
+    if runs.is_empty() {
+        return Err("Cron expression never runs".to_string());
+    }
+    let too_frequent = runs
+        .windows(2)
+        .any(|pair| (pair[1] - pair[0]).num_minutes() < MIN_CRON_GAP_MINUTES);
+    if too_frequent {
+        return Err(format!(
+            "Cron schedule must leave at least {} minutes between runs",
+            MIN_CRON_GAP_MINUTES
+        ));
+    }
+    Ok(())
+}
+
 pub struct AutomationScheduler {
     scheduler: Arc<Mutex<JobScheduler>>,
     database: Arc<Database>,
@@ -75,15 +98,17 @@ impl AutomationScheduler {
         for rule in rules {
             if let Some(rule_id) = rule.id {
                 let cron_expr = match self.trigger_to_cron(&rule.trigger_config) {
-                    Ok(expr) => {
-                        log!("Rule {}: Generated cron expression: {}", rule_id, expr);
-                        expr
-                    }
+                    Ok(expr) => expr,
                     Err(e) => {
-                        log!("Rule {}: Failed to generate cron expression: {}", rule_id, e);
-                        return Err(format!("Failed to generate cron for rule {}: {}", rule_id, e));
+                        log!("Rule {}: skipped, cannot build schedule: {}", rule_id, e);
+                        continue;
                     }
                 };
+                let throttled = matches!(rule.trigger_config, TriggerConfig::Cron { .. })
+                    && check_cron_min_gap(&cron_expr).is_err();
+                if throttled {
+                    log!("Rule {}: cron runs more often than every {} minutes, limiting it", rule_id, MIN_CRON_GAP_MINUTES);
+                }
 
                 let database = self.database.clone();
                 let engine = self.engine.clone();
@@ -97,6 +122,16 @@ impl AutomationScheduler {
                     let rule = rule_clone.clone();
 
                     Box::pin(async move {
+                        if throttled {
+                            match database.ran_within_minutes(rule_id, MIN_CRON_GAP_MINUTES).await {
+                                Ok(false) => {}
+                                Ok(true) => return,
+                                Err(e) => {
+                                    log!("Rule {}: skipped run, {}", rule_id, e);
+                                    return;
+                                }
+                            }
+                        }
                         if let Err(e) = Self::execute_rule_task(database, engine, rule.clone(), timeout_secs).await {
                             let error_str = e.to_string();
                             let is_transient = error_str.contains("530") 
@@ -113,12 +148,22 @@ impl AutomationScheduler {
                         }
                     })
                 })
-                .map_err(|e| format!("Failed to create job for rule {}: {}", rule_id, e))?;
+;
+                let job = match job {
+                    Ok(job) => job,
+                    Err(e) => {
+                        log!("Rule {}: skipped, cannot create job: {}", rule_id, e);
+                        continue;
+                    }
+                };
 
-                let job_uuid = scheduler
-                    .add(job)
-                    .await
-                    .map_err(|e| format!("Failed to add job for rule {}: {}", rule_id, e))?;
+                let job_uuid = match scheduler.add(job).await {
+                    Ok(uuid) => uuid,
+                    Err(e) => {
+                        log!("Rule {}: skipped, cannot add job: {}", rule_id, e);
+                        continue;
+                    }
+                };
 
                 jobs.insert(rule_id, job_uuid);
                 log!("Scheduled rule: {} ({})", rule_name, cron_expr);
@@ -132,14 +177,19 @@ impl AutomationScheduler {
         database: Arc<Database>,
         engine: AutomationEngine,
         rule: AutomationRule,
-        _timeout_secs: u64,
+        timeout_secs: u64,
     ) -> Result<(), String> {
         let api_key = database.get_api_key(&rule.api_key_hash).await?;
 
         log!("Executing rule: {}", rule.name);
 
-        let result = engine.execute_rule(&rule, &api_key).await
-            .map_err(|e| format!("Rule execution failed: {}", e))?;
+        let result = tokio::time::timeout(
+            tokio::time::Duration::from_secs(timeout_secs),
+            engine.execute_rule(&rule, &api_key),
+        )
+        .await
+        .map_err(|_| format!("Rule execution timed out after {} seconds", timeout_secs))?
+        .map_err(|e| format!("Rule execution failed: {}", e))?;
 
         let log_entry = ExecutionLog {
             id: None,
@@ -244,5 +294,30 @@ impl AutomationScheduler {
 impl Clone for AutomationEngine {
     fn clone(&self) -> Self {
         AutomationEngine::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_cron_min_gap;
+
+    #[test]
+    fn rejects_cron_that_fires_too_often() {
+        assert!(check_cron_min_gap("* * * * * *").is_err());
+        assert!(check_cron_min_gap("0 * * * * *").is_err());
+        assert!(check_cron_min_gap("0 0,1 0 * * *").is_err());
+        assert!(check_cron_min_gap("0 */10 * * * *").is_err());
+    }
+
+    #[test]
+    fn accepts_cron_with_enough_spacing() {
+        assert!(check_cron_min_gap("0 0 * * * *").is_ok());
+        assert!(check_cron_min_gap("0 */30 * * * *").is_ok());
+        assert!(check_cron_min_gap("0 0 3 * * *").is_ok());
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert!(check_cron_min_gap("not a cron").is_err());
     }
 }

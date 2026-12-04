@@ -2,6 +2,25 @@ use crate::api::types::*;
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(target_arch = "wasm32"))]
+fn shared_http_client() -> Client {
+    use once_cell::sync::Lazy;
+    use std::time::Duration;
+    static CLIENT: Lazy<Client> = Lazy::new(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .expect("Failed to create HTTP client")
+    });
+    CLIENT.clone()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn shared_http_client() -> Client {
+    Client::new()
+}
+
 #[derive(Clone)]
 pub struct TorboxClient {
     client: Client,
@@ -13,17 +32,13 @@ impl TorboxClient {
         let mut config = ApiConfig::default();
         config.api_key = api_key;
         
-        let client = Client::builder()
-            .build()
-            .expect("Failed to create HTTP client");
+        let client = shared_http_client();
 
         Self { client, config }
     }
 
     pub fn with_config(config: ApiConfig) -> Self {
-        let client = Client::builder()
-            .build()
-            .expect("Failed to create HTTP client");
+        let client = shared_http_client();
 
         Self { client, config }
     }

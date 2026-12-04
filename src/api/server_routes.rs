@@ -1,6 +1,6 @@
 #[cfg(feature = "ssr")]
 use axum::{
-    extract::Query,
+    extract::{Extension, Query},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json},
     Router,
@@ -9,31 +9,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "ssr")]
 use crate::api::TorboxClient;
-
 #[cfg(feature = "ssr")]
-fn extract_user_ip(headers: &HeaderMap) -> String {
-    if let Some(forwarded) = headers.get("x-forwarded-for") {
-        if let Ok(forwarded_str) = forwarded.to_str() {
-            if let Some(ip) = forwarded_str.split(',').next() {
-                return ip.trim().to_string();
-            }
-        }
-    }
-    
-    if let Some(real_ip) = headers.get("x-real-ip") {
-        if let Ok(ip_str) = real_ip.to_str() {
-            return ip_str.to_string();
-        }
-    }
-    
-    if let Some(client_ip) = headers.get("x-client-ip") {
-        if let Ok(ip_str) = client_ip.to_str() {
-            return ip_str.to_string();
-        }
-    }
-    
-    "unknown".to_string()
-}
+use crate::api::proxy::{rate_limit_middleware, ClientIdentity};
 
 #[cfg(feature = "ssr")]
 #[derive(Deserialize)]
@@ -56,11 +33,10 @@ struct DownloadResponse {
 
 #[cfg(feature = "ssr")]
 async fn handle_torrent_download(
-    headers: HeaderMap,
+    user_ip: Option<String>,
     Query(params): Query<DownloadQuery>,
     api_key: String,
 ) -> Result<Json<DownloadResponse>, StatusCode> {
-    let user_ip = extract_user_ip(&headers);
     
     let torrent_id = match params.torrent_id {
         Some(id) => id,
@@ -79,7 +55,7 @@ async fn handle_torrent_download(
         torrent_id,
         params.file_id,
         params.zip_link,
-        Some(user_ip),
+        user_ip,
         Some(false), // redirect: false for programmatic download
     ).await {
         Ok(response) => Ok(Json(DownloadResponse {
@@ -92,7 +68,7 @@ async fn handle_torrent_download(
             log::error!("Torrent download error: {:?}", e);
             Ok(Json(DownloadResponse {
                 success: false,
-                error: Some(format!("Download failed: {:?}", e)),
+                error: Some(crate::api::format_api_error(&e)),
                 detail: "Failed to request download".to_string(),
                 data: None,
             }))
@@ -102,11 +78,10 @@ async fn handle_torrent_download(
 
 #[cfg(feature = "ssr")]
 async fn handle_web_download(
-    headers: HeaderMap,
+    user_ip: Option<String>,
     Query(params): Query<DownloadQuery>,
     api_key: String,
 ) -> Result<Json<DownloadResponse>, StatusCode> {
-    let user_ip = extract_user_ip(&headers);
     
     let web_id = match params.web_id {
         Some(id) => id,
@@ -125,7 +100,7 @@ async fn handle_web_download(
         web_id,
         params.file_id,
         params.zip_link,
-        Some(user_ip),
+        user_ip,
         Some(false), // redirect: false for programmatic download
     ).await {
         Ok(response) => Ok(Json(DownloadResponse {
@@ -138,7 +113,7 @@ async fn handle_web_download(
             log::error!("Web download error: {:?}", e);
             Ok(Json(DownloadResponse {
                 success: false,
-                error: Some(format!("Download failed: {:?}", e)),
+                error: Some(crate::api::format_api_error(&e)),
                 detail: "Failed to request download".to_string(),
                 data: None,
             }))
@@ -148,11 +123,10 @@ async fn handle_web_download(
 
 #[cfg(feature = "ssr")]
 async fn handle_usenet_download(
-    headers: HeaderMap,
+    user_ip: Option<String>,
     Query(params): Query<DownloadQuery>,
     api_key: String,
 ) -> Result<Json<DownloadResponse>, StatusCode> {
-    let user_ip = extract_user_ip(&headers);
     
     let usenet_id = match params.usenet_id {
         Some(id) => id,
@@ -171,7 +145,7 @@ async fn handle_usenet_download(
         usenet_id,
         params.file_id,
         params.zip_link,
-        Some(user_ip),
+        user_ip,
         Some(false), // redirect: false for programmatic download
     ).await {
         Ok(response) => Ok(Json(DownloadResponse {
@@ -184,7 +158,7 @@ async fn handle_usenet_download(
             log::error!("Usenet download error: {:?}", e);
             Ok(Json(DownloadResponse {
                 success: false,
-                error: Some(format!("Download failed: {:?}", e)),
+                error: Some(crate::api::format_api_error(&e)),
                 detail: "Failed to request download".to_string(),
                 data: None,
             }))
@@ -245,10 +219,12 @@ pub fn create_download_routes() -> Router<()> {
         .route("/api/torrents/download", axum::routing::get(handle_torrent_download_with_key))
         .route("/api/webdl/download", axum::routing::get(handle_web_download_with_key))
         .route("/api/usenet/download", axum::routing::get(handle_usenet_download_with_key))
+        .layer(axum::middleware::from_fn(rate_limit_middleware))
 }
 
 #[cfg(feature = "ssr")]
 async fn handle_torrent_download_with_key(
+    Extension(identity): Extension<ClientIdentity>,
     headers: HeaderMap,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
@@ -268,7 +244,7 @@ async fn handle_torrent_download_with_key(
         zip_link: query.get("zip_link").and_then(|s| s.parse().ok()),
     };
 
-    match handle_torrent_download(headers, Query(download_params), api_key).await {
+    match handle_torrent_download(identity.user_ip, Query(download_params), api_key).await {
         Ok(json) => json.into_response(),
         Err(status) => status.into_response(),
     }
@@ -276,6 +252,7 @@ async fn handle_torrent_download_with_key(
 
 #[cfg(feature = "ssr")]
 async fn handle_web_download_with_key(
+    Extension(identity): Extension<ClientIdentity>,
     headers: HeaderMap,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
@@ -295,7 +272,7 @@ async fn handle_web_download_with_key(
         zip_link: query.get("zip_link").and_then(|s| s.parse().ok()),
     };
 
-    match handle_web_download(headers, Query(download_params), api_key).await {
+    match handle_web_download(identity.user_ip, Query(download_params), api_key).await {
         Ok(json) => json.into_response(),
         Err(status) => status.into_response(),
     }
@@ -303,6 +280,7 @@ async fn handle_web_download_with_key(
 
 #[cfg(feature = "ssr")]
 async fn handle_usenet_download_with_key(
+    Extension(identity): Extension<ClientIdentity>,
     headers: HeaderMap,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
@@ -322,7 +300,7 @@ async fn handle_usenet_download_with_key(
         zip_link: query.get("zip_link").and_then(|s| s.parse().ok()),
     };
 
-    match handle_usenet_download(headers, Query(download_params), api_key).await {
+    match handle_usenet_download(identity.user_ip, Query(download_params), api_key).await {
         Ok(json) => json.into_response(),
         Err(status) => status.into_response(),
     }

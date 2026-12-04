@@ -31,12 +31,16 @@ thiserror = "2"
 anyhow = "1.0"
 
 [dependencies.rusqlite]
-version = "0.31"
+version = "0.43"
 features = ["bundled"]
 optional = true
 
 [dependencies.tokio-cron-scheduler]
 version = "0.9"
+optional = true
+
+[dependencies.cron]
+version = "0.12"
 optional = true
 
 [dependencies.aes-gcm]
@@ -75,6 +79,7 @@ ssr = [
     "reqwest/rustls-tls",
     "rusqlite",
     "tokio-cron-scheduler",
+    "dep:cron",
     "aes-gcm",
     "sha2",
     "rand",

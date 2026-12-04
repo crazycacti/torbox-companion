@@ -672,13 +672,18 @@ pub fn StreamPage() -> impl IntoView {
                     </div>
                 </div>
 
-            <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+            <script src="/vendor/hls-1.7.4.min.js" integrity="sha384-p9vgU/7IYJWd3I4STrtqxqR/2cAQlhIX7D/HrTnIMEjjcUox165b7se7sxmm3zDg"></script>
             <script>
                 {r#"
                     const urlParams = new URLSearchParams(window.location.search);
                     const streamUrl = urlParams.get('url');
                     const presignedToken = urlParams.get('presigned_token');
-                    const userToken = urlParams.get('user_token');
+                    const userToken = window.localStorage.getItem('api_key');
+                    if (urlParams.has('user_token')) {
+                        urlParams.delete('user_token');
+                        const remainingQuery = urlParams.toString();
+                        history.replaceState(null, '', window.location.pathname + (remainingQuery ? '?' + remainingQuery : ''));
+                    }
                     const metadataJson = urlParams.get('metadata');
                     
                     let metadata = null;

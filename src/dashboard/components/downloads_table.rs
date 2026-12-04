@@ -1359,6 +1359,11 @@ pub fn DownloadsTable(
     #[cfg(target_arch = "wasm32")]
     {
         let downloads_poll = downloads.clone();
+        let poll_alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        {
+            let poll_alive = poll_alive.clone();
+            on_cleanup(move || poll_alive.store(false, std::sync::atomic::Ordering::Relaxed));
+        }
         spawn_local(async move {
             use wasm_bindgen_futures::JsFuture;
             use web_sys::js_sys::Promise;
@@ -1378,6 +1383,9 @@ pub fn DownloadsTable(
             let _ = JsFuture::from(promise).await;
             
             loop {
+                if !poll_alive.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
                 let document_hidden = web_sys::window()
                     .and_then(|w| w.document())
                     .map(|d| d.hidden())
@@ -3055,10 +3063,6 @@ pub fn DownloadsTable(
                                                                                             
                                                                                             let encoded_token = js_sys::encode_uri_component(&new_stream_data.presigned_token);
                                                                                             player_url.push_str(&format!("&presigned_token={}", encoded_token.as_string().unwrap_or_default()));
-                                                                                            if let Some(user_token) = &new_stream_data.user_token {
-                                                                                                let encoded_user_token = js_sys::encode_uri_component(user_token);
-                                                                                                player_url.push_str(&format!("&user_token={}", encoded_user_token.as_string().unwrap_or_default()));
-                                                                                            }
                                                                                             if let Some(metadata) = &new_stream_data.metadata {
                                                                                                 if let Ok(metadata_json) = serde_json::to_string(metadata) {
                                                                                                     let encoded_metadata = js_sys::encode_uri_component(&metadata_json);
@@ -3093,10 +3097,6 @@ pub fn DownloadsTable(
                                                                                         
                                                                                         let encoded_token = js_sys::encode_uri_component(&stream_data_fallback.presigned_token);
                                                                                         player_url.push_str(&format!("&presigned_token={}", encoded_token.as_string().unwrap_or_default()));
-                                                                                        if let Some(user_token) = &stream_data_fallback.user_token {
-                                                                                            let encoded_user_token = js_sys::encode_uri_component(user_token);
-                                                                                            player_url.push_str(&format!("&user_token={}", encoded_user_token.as_string().unwrap_or_default()));
-                                                                                        }
                                                                                         if let Some(metadata) = &stream_data_fallback.metadata {
                                                                                             if let Ok(metadata_json) = serde_json::to_string(metadata) {
                                                                                                 let encoded_metadata = js_sys::encode_uri_component(&metadata_json);
@@ -3138,10 +3138,6 @@ pub fn DownloadsTable(
                                                     
                                                     let encoded_token = js_sys::encode_uri_component(&stream_data.presigned_token);
                                                     player_url.push_str(&format!("&presigned_token={}", encoded_token.as_string().unwrap_or_default()));
-                                                    if let Some(user_token) = &stream_data.user_token {
-                                                        let encoded_user_token = js_sys::encode_uri_component(user_token);
-                                                        player_url.push_str(&format!("&user_token={}", encoded_user_token.as_string().unwrap_or_default()));
-                                                    }
                                                     
                                                     if let Some(metadata) = &stream_data.metadata {
                                                         if let Ok(metadata_json) = serde_json::to_string(metadata) {

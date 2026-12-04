@@ -243,6 +243,27 @@ impl Database {
         Ok(hash)
     }
 
+    pub async fn ran_within_minutes(&self, rule_id: i64, minutes: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().await;
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM rule_execution_log
+             WHERE rule_id = ? AND executed_at > datetime('now', '-' || ? || ' minutes'))",
+            params![rule_id, minutes],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|e| format!("Failed to read last run: {}", e))
+    }
+
+    pub async fn has_api_key(&self, api_key_hash: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().await;
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM api_keys WHERE api_key_hash = ?)",
+            params![api_key_hash],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|e| format!("Failed to check API key: {}", e))
+    }
+
     pub async fn get_api_key(&self, api_key_hash: &str) -> Result<String, String> {
         let conn = self.conn.lock().await;
 
@@ -463,6 +484,13 @@ impl Database {
                 params![rule_id, api_key_hash],
             )
             .map_err(|e| format!("Failed to delete rule: {}", e))?;
+
+        conn.execute(
+            "DELETE FROM api_keys WHERE api_key_hash = ?
+             AND NOT EXISTS (SELECT 1 FROM automation_rules WHERE api_key_hash = ?)",
+            params![api_key_hash, api_key_hash],
+        )
+        .map_err(|e| format!("Failed to remove unused API key: {}", e))?;
 
         Ok(rows_affected > 0)
     }

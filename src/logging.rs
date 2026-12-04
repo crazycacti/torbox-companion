@@ -73,12 +73,7 @@ pub async fn logging_middleware(request: Request, next: Next) -> Response {
         ];
 
         if let Some(query) = query {
-            let query_display = if query.len() > 50 {
-                format!("{}...", &query[..50])
-            } else {
-                query.to_string()
-            };
-            log_parts.push(format!("?{}", query_display));
+            log_parts.push(format!("?{}", redact_query(query)));
         }
 
         log_parts.push(format!("{} {}", status_icon, status.as_u16()));
@@ -88,8 +83,8 @@ pub async fn logging_middleware(request: Request, next: Next) -> Response {
         if status >= StatusCode::BAD_REQUEST {
             log!("{} [ERROR]", log_parts.join(" "));
             if !sanitized_headers.is_empty() && sanitized_headers != "none" {
-                let header_preview = if sanitized_headers.len() > 100 {
-                    format!("{}...", &sanitized_headers[..100])
+                let header_preview = if let Some((idx, _)) = sanitized_headers.char_indices().nth(100) {
+                    format!("{}...", &sanitized_headers[..idx])
                 } else {
                     sanitized_headers
                 };
@@ -101,6 +96,38 @@ pub async fn logging_middleware(request: Request, next: Next) -> Response {
     }
 
     response
+}
+
+#[cfg(feature = "ssr")]
+const MAX_LOGGED_QUERY_CHARS: usize = 120;
+
+#[cfg(feature = "ssr")]
+fn is_sensitive_query_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    ["token", "key", "secret", "password", "auth", "url", "magnet", "metadata"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+#[cfg(feature = "ssr")]
+fn redact_query(query: &str) -> String {
+    let redacted: Vec<String> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let key = pair.split('=').next().unwrap_or_default();
+            if is_sensitive_query_key(key) {
+                format!("{key}=[REDACTED]")
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect();
+    let joined = redacted.join("&");
+    match joined.char_indices().nth(MAX_LOGGED_QUERY_CHARS) {
+        Some((idx, _)) => format!("{}...", &joined[..idx]),
+        None => joined,
+    }
 }
 
 #[cfg(feature = "ssr")]
@@ -133,3 +160,25 @@ fn sanitize_headers(headers: &HeaderMap<HeaderValue>) -> String {
     }
 }
 
+
+#[cfg(all(test, feature = "ssr"))]
+mod tests {
+    use super::redact_query;
+
+    #[test]
+    fn redacts_tokens_and_keeps_ids() {
+        let out = redact_query("token=abcd-1234&presigned_token=xyz&user_token=k&torrent_id=5");
+        assert!(!out.contains("abcd"));
+        assert!(!out.contains("xyz"));
+        assert!(out.contains("torrent_id=5"));
+        assert!(out.contains("token=[REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_stream_urls_and_cuts_on_char_boundary() {
+        let out = redact_query("url=https%3A%2F%2Fcdn&metadata=%7B%7D");
+        assert!(!out.contains("cdn"));
+        let long = format!("q={}", "\u{e9}".repeat(200));
+        let _ = redact_query(&long);
+    }
+}
