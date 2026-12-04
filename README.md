@@ -85,7 +85,7 @@ Schedule automated actions on torrents based on conditions.
 ### Features
 
 - Multiple conditions (seeding time, ratio, stalled time, file size, progress, etc.)
-- Cron expressions or interval triggers (at least 30 minutes between runs)
+- Cron triggers (six fields starting with seconds; day of week 1 is Sunday, 7 is Saturday; at least 30 minutes between runs) or interval triggers (30 minutes or more)
 - Actions: stop seeding, delete, stop, resume, restart, reannounce, force start
 - Execution logs with success/failure status
 - Force run on demand
@@ -145,7 +145,7 @@ TORBOX_PROXY_MAX_BODY_MB=100
 **Site / proxy:**
 
 - `SITE_URL` - Optional. Your public origin if you want absolute SEO tags. Leave unset for self-hosted defaults (relative assets, no hardcoded host).
-- `TORBOX_PROXY_RATE_LIMIT` - Max API requests per client IP per minute, shared by the TorBox proxy, download links and automation routes (default: 300). Behind a reverse proxy, set `X-Forwarded-For` or `X-Real-IP` to the visitor. Those headers are trusted when the TCP peer is local/private, or when `TORBOX_TRUST_PROXY=1` (required for public CDN/proxy peers such as Cloudflare). If headers are present but not trusted, rate limits fall back to a per-API-key bucket instead of the proxy IP.
+- `TORBOX_PROXY_RATE_LIMIT` - Max API requests per client IP per minute (default: 300). The TorBox proxy, download links and automation routes each have their own limit. IPv6 clients are counted per /64. Behind a reverse proxy, set `X-Forwarded-For` or `X-Real-IP` to the visitor. Those headers are trusted when the TCP peer is local/private, or when `TORBOX_TRUST_PROXY=1` (required for public CDN/proxy peers such as Cloudflare). If headers are present but not trusted, they are ignored and the connecting IP is used.
 - `TORBOX_TRUST_PROXY` - Set to `1` when a public reverse proxy/CDN sets forwarded client IP headers. Without this, public proxy peers are not treated as the visitor.
 - `TORBOX_PROXY_MAX_BODY_MB` - Max upload body size through the TorBox proxy in MiB (default: 100). Oversized bodies return HTTP 413.
 
@@ -163,7 +163,7 @@ TORBOX_PROXY_MAX_BODY_MB=100
 - Regular usage: Stored locally in browser only
 - Download and automation APIs accept `Authorization: Bearer` or `X-Api-Key` only (not query strings)
 
-API keys are never sent to third parties by this app. The stream player is served from this app (no CDN) and does not put the key in its URL. Request logs redact token, key and URL query values. Responses carry `nosniff`, `no-referrer` and frame-blocking headers, and the TorBox proxy sends no CORS headers, so other sites cannot call it from a browser.
+API keys are never sent to third parties by this app. The stream player is served from this app (no CDN) and does not put the key in its page URL. It sends the key to TorBox as the `token` query parameter that TorBox's stream API requires, so a reverse proxy that logs full request URIs records it for `/api/v1/api/stream/` requests. Request logs redact token, key and URL query values. Responses carry `nosniff`, `no-referrer` and frame-blocking headers, and the TorBox proxy sends no CORS headers, so other sites cannot call it from a browser.
 
 ## Privacy
 

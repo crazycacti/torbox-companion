@@ -123,11 +123,31 @@ fn trust_forwarded_headers(peer: Option<SocketAddr>) -> bool {
     *TRUST_PROXY_ENV || peer.map(|addr| is_trusted_proxy_peer(addr.ip())).unwrap_or(false)
 }
 
-fn parse_ip_header(value: &str) -> Option<String> {
-    value.trim().parse::<IpAddr>().ok().map(|ip| ip.to_string())
+fn parse_ip_header(value: &str) -> Option<IpAddr> {
+    value.trim().parse::<IpAddr>().ok()
 }
 
-fn extract_forwarded_ip(headers: &HeaderMap) -> Option<String> {
+fn rate_limit_key_for_ip(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let segments = v6.segments();
+                format!(
+                    "{:x}:{:x}:{:x}:{:x}::/64",
+                    segments[0], segments[1], segments[2], segments[3]
+                )
+            }
+        },
+    }
+}
+
+fn identity_for_ip(ip: IpAddr) -> ClientIdentity {
+    ClientIdentity { rate_limit_key: rate_limit_key_for_ip(ip), user_ip: Some(ip.to_string()) }
+}
+
+fn extract_forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
     let from_forwarded_for = headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
@@ -166,20 +186,17 @@ pub fn resolve_client_identity(headers: &HeaderMap, peer: Option<SocketAddr>) ->
 
     if trust_forwarded_headers(peer) {
         return match forwarded {
-            Some(ip) => ClientIdentity { rate_limit_key: ip.clone(), user_ip: Some(ip) },
+            Some(ip) => identity_for_ip(ip),
             None => ClientIdentity { rate_limit_key: fallback_key(), user_ip: None },
         };
     }
 
-    if forwarded.is_some() {
-        return ClientIdentity { rate_limit_key: fallback_key(), user_ip: None };
-    }
-
     match peer {
-        Some(addr) => {
-            let ip = addr.ip().to_string();
-            ClientIdentity { rate_limit_key: ip.clone(), user_ip: Some(ip) }
-        }
+        Some(addr) if forwarded.is_some() => ClientIdentity {
+            rate_limit_key: rate_limit_key_for_ip(addr.ip()),
+            user_ip: None,
+        },
+        Some(addr) => identity_for_ip(addr.ip()),
         None => ClientIdentity { rate_limit_key: fallback_key(), user_ip: None },
     }
 }
@@ -243,6 +260,7 @@ fn normalize_proxy_path(path: String) -> String {
 fn is_safe_proxy_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     !(path.contains("..")
+        || path.chars().any(|c| c.is_control())
         || path.contains('\\')
         || path.contains('?')
         || path.contains('#')
@@ -485,6 +503,42 @@ mod tests {
         let b = resolve_client_identity(&other_spoof, Some(peer));
         assert_eq!(a.user_ip, None);
         assert_eq!(a.rate_limit_key, b.rate_limit_key);
+    }
+
+    #[test]
+    fn rotating_authorization_from_untrusted_peer_shares_one_bucket() {
+        let peer: SocketAddr = "8.8.8.8:5000".parse().unwrap();
+        let mut first = HeaderMap::new();
+        first.insert("x-forwarded-for", "1.2.3.4".parse().unwrap());
+        first.insert("authorization", "Bearer one".parse().unwrap());
+        let mut second = HeaderMap::new();
+        second.insert("x-forwarded-for", "1.2.3.4".parse().unwrap());
+        second.insert("authorization", "Bearer two".parse().unwrap());
+        assert_eq!(
+            resolve_client_identity(&first, Some(peer)).rate_limit_key,
+            resolve_client_identity(&second, Some(peer)).rate_limit_key
+        );
+    }
+
+    #[test]
+    fn ipv6_clients_in_one_prefix_share_a_bucket() {
+        let a: SocketAddr = "[2001:db8:1:2::1]:5000".parse().unwrap();
+        let b: SocketAddr = "[2001:db8:1:2:ffff::9]:5000".parse().unwrap();
+        let other: SocketAddr = "[2001:db8:1:3::1]:5000".parse().unwrap();
+        let headers = HeaderMap::new();
+        let key_a = resolve_client_identity(&headers, Some(a)).rate_limit_key;
+        assert_eq!(key_a, resolve_client_identity(&headers, Some(b)).rate_limit_key);
+        assert_ne!(key_a, resolve_client_identity(&headers, Some(other)).rate_limit_key);
+        assert_eq!(
+            resolve_client_identity(&headers, Some(a)).user_ip.as_deref(),
+            Some("2001:db8:1:2::1")
+        );
+    }
+
+    #[test]
+    fn control_characters_cannot_hide_traversal() {
+        assert!(!is_allowed_main_api_path("/v1/api/.\t./x"));
+        assert!(!is_allowed_main_api_path("/v1/api/.\n./x"));
     }
 
     #[test]

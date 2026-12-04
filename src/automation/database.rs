@@ -243,17 +243,6 @@ impl Database {
         Ok(hash)
     }
 
-    pub async fn ran_within_minutes(&self, rule_id: i64, minutes: i64) -> Result<bool, String> {
-        let conn = self.conn.lock().await;
-        conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM rule_execution_log
-             WHERE rule_id = ? AND executed_at > datetime('now', '-' || ? || ' minutes'))",
-            params![rule_id, minutes],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(|e| format!("Failed to read last run: {}", e))
-    }
-
     pub async fn has_api_key(&self, api_key_hash: &str) -> Result<bool, String> {
         let conn = self.conn.lock().await;
         conn.query_row(

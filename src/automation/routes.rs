@@ -566,11 +566,20 @@ async fn force_run_rule(
     use crate::automation::engine::AutomationEngine;
     let engine = AutomationEngine::new();
     
-    let result = match engine.execute_rule(&rule, &api_key).await {
-        Ok(result) => result,
-        Err(e) => {
+    let run = tokio::time::timeout(
+        tokio::time::Duration::from_secs(state.execution_timeout_secs),
+        engine.execute_rule(&rule, &api_key),
+    )
+    .await;
+    let result = match run {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => {
             log!("Failed to execute rule: {}", e);
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        Err(_) => {
+            log!("Rule {} force run timed out after {} seconds", id.0, state.execution_timeout_secs);
+            return Err(StatusCode::GATEWAY_TIMEOUT);
         }
     };
 

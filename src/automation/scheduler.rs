@@ -10,12 +10,57 @@ use uuid::Uuid;
 pub const MIN_CRON_GAP_MINUTES: i64 = 30;
 const CRON_GAP_SAMPLE_SIZE: usize = 64;
 
+const DAY_OF_WEEK_FIELD: usize = 5;
+
+fn shift_legacy_weekday_number(token: &str) -> Result<String, String> {
+    if token.is_empty() || !token.chars().all(|c| c.is_ascii_digit()) {
+        return Ok(token.to_string());
+    }
+    match token.parse::<u8>() {
+        Ok(day @ 1..=7) => Ok((day - 1).to_string()),
+        _ => Err(format!("Invalid day of week {}: use 1 (Sunday) to 7 (Saturday)", token)),
+    }
+}
+
+fn shift_legacy_weekday_field(field: &str) -> Result<String, String> {
+    field
+        .split(',')
+        .map(|item| {
+            let (range, step) = match item.split_once('/') {
+                Some((range, step)) => (range, Some(step)),
+                None => (item, None),
+            };
+            let shifted_range = range
+                .split('-')
+                .map(shift_legacy_weekday_number)
+                .collect::<Result<Vec<_>, _>>()?
+                .join("-");
+            Ok(match step {
+                Some(step) => format!("{}/{}", shifted_range, step),
+                None => shifted_range,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()
+        .map(|items| items.join(","))
+}
+
+pub fn to_scheduler_cron(expression: &str) -> Result<String, String> {
+    let mut fields: Vec<String> = expression.split_whitespace().map(str::to_string).collect();
+    if fields.is_empty() {
+        return Err("Cron expression cannot be empty".to_string());
+    }
+    if let Some(day_of_week) = fields.get_mut(DAY_OF_WEEK_FIELD) {
+        *day_of_week = shift_legacy_weekday_field(day_of_week)?;
+    }
+    Ok(fields.join(" "))
+}
+
 pub fn check_cron_min_gap(expression: &str) -> Result<(), String> {
     let schedule = croner::parser::CronParser::builder()
         .seconds(croner::parser::Seconds::Required)
         .dom_and_dow(true)
         .build()
-        .parse(expression.trim())
+        .parse(&to_scheduler_cron(expression)?)
         .map_err(|e| format!("Invalid cron expression: {}", e))?;
     let runs: Vec<_> = schedule
         .iter_after(chrono::Utc::now())
@@ -34,6 +79,22 @@ pub fn check_cron_min_gap(expression: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn claim_throttled_start(
+    last_start: &std::sync::Mutex<Option<std::time::Instant>>,
+    now: std::time::Instant,
+) -> bool {
+    let min_gap = std::time::Duration::from_secs(MIN_CRON_GAP_MINUTES as u64 * 60);
+    let mut last_start = match last_start.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if matches!(*last_start, Some(previous) if now.duration_since(previous) < min_gap) {
+        return false;
+    }
+    *last_start = Some(now);
+    true
 }
 
 pub struct AutomationScheduler {
@@ -110,8 +171,12 @@ impl AutomationScheduler {
                         continue;
                     }
                 };
-                let throttled = matches!(rule.trigger_config, TriggerConfig::Cron { .. })
-                    && check_cron_min_gap(&cron_expr).is_err();
+                let throttled = match &rule.trigger_config {
+                    TriggerConfig::Cron { expression } => check_cron_min_gap(expression).is_err(),
+                    TriggerConfig::Interval { .. } => false,
+                };
+                let last_throttled_start: Arc<std::sync::Mutex<Option<std::time::Instant>>> =
+                    Arc::new(std::sync::Mutex::new(None));
                 if throttled {
                     log!("Rule {}: cron runs more often than every {} minutes, limiting it", rule_id, MIN_CRON_GAP_MINUTES);
                 }
@@ -126,17 +191,12 @@ impl AutomationScheduler {
                     let database = database.clone();
                     let engine = engine.clone();
                     let rule = rule_clone.clone();
+                    let may_start = !throttled
+                        || claim_throttled_start(&last_throttled_start, std::time::Instant::now());
 
                     Box::pin(async move {
-                        if throttled {
-                            match database.ran_within_minutes(rule_id, MIN_CRON_GAP_MINUTES).await {
-                                Ok(false) => {}
-                                Ok(true) => return,
-                                Err(e) => {
-                                    log!("Rule {}: skipped run, {}", rule_id, e);
-                                    return;
-                                }
-                            }
+                        if !may_start {
+                            return;
                         }
                         if let Err(e) = Self::execute_rule_task(database, engine, rule.clone(), timeout_secs).await {
                             let error_str = e.to_string();
@@ -227,13 +287,7 @@ impl AutomationScheduler {
 
     fn trigger_to_cron(&self, trigger: &TriggerConfig) -> Result<String, String> {
         match trigger {
-            TriggerConfig::Cron { expression } => {
-                let expr = expression.trim();
-                if expr.is_empty() {
-                    return Err("Cron expression cannot be empty".to_string());
-                }
-                Ok(expr.to_string())
-            },
+            TriggerConfig::Cron { expression } => to_scheduler_cron(expression),
             TriggerConfig::Interval { minutes } => {
                 let minutes = if *minutes < 30 { 30 } else { *minutes };
 
@@ -305,7 +359,36 @@ impl Clone for AutomationEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::check_cron_min_gap;
+    use super::{check_cron_min_gap, claim_throttled_start, to_scheduler_cron};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stored_weekday_numbers_keep_their_old_meaning() {
+        assert_eq!(to_scheduler_cron("0 0 3 * * 1").unwrap(), "0 0 3 * * 0");
+        assert_eq!(to_scheduler_cron("0 0 3 * * 2-6").unwrap(), "0 0 3 * * 1-5");
+        assert_eq!(to_scheduler_cron("0 0 3 * * 1,7").unwrap(), "0 0 3 * * 0,6");
+        assert_eq!(to_scheduler_cron("0 0 3 * * 1/2").unwrap(), "0 0 3 * * 0/2");
+        assert_eq!(to_scheduler_cron("0 0 3 * * MON-FRI").unwrap(), "0 0 3 * * MON-FRI");
+        assert_eq!(to_scheduler_cron("0 0 3 * * *").unwrap(), "0 0 3 * * *");
+        assert_eq!(to_scheduler_cron(" 0 0 3 * *  * ").unwrap(), "0 0 3 * * *");
+    }
+
+    #[test]
+    fn weekday_zero_stays_invalid_as_before() {
+        assert!(to_scheduler_cron("0 0 3 * * 0").is_err());
+        assert!(to_scheduler_cron("0 0 3 * * 8").is_err());
+        assert!(to_scheduler_cron("   ").is_err());
+    }
+
+    #[test]
+    fn throttled_rule_starts_once_per_gap_even_when_runs_fail() {
+        let last_start = std::sync::Mutex::new(None);
+        let start = Instant::now();
+        assert!(claim_throttled_start(&last_start, start));
+        assert!(!claim_throttled_start(&last_start, start + Duration::from_secs(1)));
+        assert!(!claim_throttled_start(&last_start, start + Duration::from_secs(29 * 60)));
+        assert!(claim_throttled_start(&last_start, start + Duration::from_secs(30 * 60)));
+    }
 
     #[test]
     fn rejects_cron_that_fires_too_often() {

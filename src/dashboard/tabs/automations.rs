@@ -52,6 +52,28 @@ pub struct ExecutionLog {
     pub partial: Option<bool>,
 }
 
+fn rule_save_failure_message(status: u16, body: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<ApiResponse<serde_json::Value>>(body).ok();
+    if matches!(status, 200 | 201) {
+        return match parsed {
+            Some(response) if !response.success => {
+                Some(response.error.unwrap_or_else(|| "Failed to save".to_string()))
+            }
+            _ => None,
+        };
+    }
+    if let Some(message) = parsed.and_then(|response| response.error) {
+        return Some(message);
+    }
+    Some(match status {
+        401 => "TorBox did not accept this API key".to_string(),
+        429 => "Too many requests. Try again in a minute.".to_string(),
+        502 => "Could not reach TorBox. Try again.".to_string(),
+        _ if body.trim().is_empty() => format!("Failed to save: HTTP {}", status),
+        _ => format!("Failed to save: {}", body.trim()),
+    })
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ApiResponse<T> {
     pub success: bool,
@@ -1936,30 +1958,19 @@ fn RuleModal(
                                                             
                                                             if let Ok(response) = future.await {
                                                                 let resp: web_sys::Response = response.dyn_into().unwrap();
-                                                                if resp.status() == 200 || resp.status() == 201 {
-                                                                    saving_clone.set(false);
-                                                                    on_save_clone();
-                                                                } else {
-                                                                    let text_promise = resp.text().unwrap();
-                                                                    let text_future = wasm_bindgen_futures::JsFuture::from(text_promise);
-                                                                    if let Ok(text_value) = text_future.await {
-                                                                        if let Some(text) = text_value.as_string() {
-                                                                            if let Ok(api_response) = serde_json::from_str::<ApiResponse<serde_json::Value>>(&text) {
-                                                                                if let Some(err_msg) = api_response.error {
-                                                                                    save_error_clone.set(Some(err_msg));
-                                                                                } else {
-                                                                                    save_error_clone.set(Some(format!("Failed to save: {}", text)));
-                                                                                }
-                                                                            } else {
-                                                                                save_error_clone.set(Some(format!("Failed to save: {}", text)));
-                                                                            }
-                                                                        } else {
-                                                                            save_error_clone.set(Some(format!("Failed to save: {}", resp.status())));
-                                                                        }
-                                                                    } else {
-                                                                        save_error_clone.set(Some(format!("Failed to save: {}", resp.status())));
-                                                                    }
-                                                                    saving_clone.set(false);
+                                                                let status = resp.status();
+                                                                let body = match resp.text() {
+                                                                    Ok(text_promise) => wasm_bindgen_futures::JsFuture::from(text_promise)
+                                                                        .await
+                                                                        .ok()
+                                                                        .and_then(|value| value.as_string())
+                                                                        .unwrap_or_default(),
+                                                                    Err(_) => String::new(),
+                                                                };
+                                                                saving_clone.set(false);
+                                                                match rule_save_failure_message(status, &body) {
+                                                                    None => on_save_clone(),
+                                                                    Some(message) => save_error_clone.set(Some(message)),
                                                                 }
                                                             } else {
                                                                 save_error_clone.set(Some("Network request failed".to_string()));
